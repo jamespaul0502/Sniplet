@@ -420,17 +420,23 @@ pub fn create_tray_icon<F>(
 where
     F: Fn(&AppHandle, &str) + Send + Sync + 'static,
 {
-    let item_region = MenuItem::with_id(app, "capture_region", "Capture Region", true, None::<&str>)?;
-    let item_fullscreen = MenuItem::with_id(
+    let item_region = MenuItem::with_id(
         app,
-        "capture_fullscreen",
-        "Capture Fullscreen",
+        "capture_region",
+        "区域 / 窗口截图 (Ctrl+Shift+A)",
         true,
         None::<&str>,
     )?;
-    let item_scroll = MenuItem::with_id(app, "scroll_capture", "Scroll Capture", true, None::<&str>)?;
-    let item_history = MenuItem::with_id(app, "open_history", "History Board", true, None::<&str>)?;
-    let item_exit = MenuItem::with_id(app, "exit_app", "Exit", true, None::<&str>)?;
+    let item_fullscreen = MenuItem::with_id(
+        app,
+        "capture_fullscreen",
+        "全屏截图",
+        true,
+        None::<&str>,
+    )?;
+    let item_scroll = MenuItem::with_id(app, "scroll_capture", "滚动长截图", true, None::<&str>)?;
+    let item_history = MenuItem::with_id(app, "open_history", "打开截图历史板", true, None::<&str>)?;
+    let item_exit = MenuItem::with_id(app, "exit_app", "退出 Sniplet", true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
@@ -449,7 +455,7 @@ where
 
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
-        .tooltip("Sniplet")
+        .tooltip("Sniplet 截图")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(move |app_handle, event| {

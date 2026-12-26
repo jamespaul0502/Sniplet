@@ -466,7 +466,7 @@ async fn pick_save_path(
 }
 
 #[tauri::command]
-pub fn start_capture_session(
+pub async fn start_capture_session(
     app: AppHandle,
     state: State<'_, AppState>,
     mode: CaptureSourceKind,
@@ -475,7 +475,7 @@ pub fn start_capture_session(
 }
 
 #[tauri::command]
-pub fn get_active_capture_session(
+pub async fn get_active_capture_session(
     state: State<'_, AppState>,
 ) -> Result<Option<CaptureSessionPayload>, SnipletError> {
     let guard = state.active_session.lock();
@@ -486,27 +486,27 @@ pub fn get_active_capture_session(
 }
 
 #[tauri::command]
-pub fn capture_region_now(rect: RectI32) -> Result<String, SnipletError> {
+pub async fn capture_region_now(rect: RectI32) -> Result<String, SnipletError> {
     capture::ensure_per_monitor_v2_dpi();
     let img = capture::capture_region(rect)?;
     capture::encode_png_data_url(&img)
 }
 
 #[tauri::command]
-pub fn enumerate_windows_cmd() -> Result<Vec<WindowInfo>, SnipletError> {
+pub async fn enumerate_windows_cmd() -> Result<Vec<WindowInfo>, SnipletError> {
     capture::ensure_per_monitor_v2_dpi();
     Ok(capture::enumerate_windows(Some(std::process::id())))
 }
 
 #[tauri::command]
-pub fn capture_window_cmd(hwnd: isize) -> Result<String, SnipletError> {
+pub async fn capture_window_cmd(hwnd: isize) -> Result<String, SnipletError> {
     capture::ensure_per_monitor_v2_dpi();
     let img = capture::capture_window(hwnd)?;
     capture::encode_png_data_url(&img)
 }
 
 #[tauri::command]
-pub fn export_annotated_image(
+pub async fn export_annotated_image(
     state: State<'_, AppState>,
     session_id: String,
     crop_rect: RectI32,
@@ -552,7 +552,7 @@ pub async fn save_image_dialog_or_path(
 }
 
 #[tauri::command]
-pub fn copy_annotated_to_clipboard(
+pub async fn copy_annotated_to_clipboard(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
@@ -567,13 +567,13 @@ pub fn copy_annotated_to_clipboard(
 }
 
 #[tauri::command]
-pub fn read_clipboard_image_data_url() -> Result<String, SnipletError> {
+pub async fn read_clipboard_image_data_url() -> Result<String, SnipletError> {
     let img = capture::read_image_from_clipboard()?;
     capture::encode_png_data_url(&img)
 }
 
 #[tauri::command]
-pub fn pin_annotated_image(
+pub async fn pin_annotated_image(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
@@ -667,7 +667,7 @@ pub async fn save_pin_image(
 }
 
 #[tauri::command]
-pub fn start_scroll_capture(
+pub async fn start_scroll_capture(
     app: AppHandle,
     state: State<'_, AppState>,
     region: RectI32,
@@ -682,7 +682,7 @@ pub fn start_scroll_capture(
 }
 
 #[tauri::command]
-pub fn stop_scroll_capture(state: State<'_, AppState>) -> Result<ScrollCaptureStatus, SnipletError> {
+pub async fn stop_scroll_capture(state: State<'_, AppState>) -> Result<ScrollCaptureStatus, SnipletError> {
     let (stitched_img, stitch_res) = state.scroll.stop()?;
     let preview_data_url = capture::encode_png_data_url(&stitched_img).ok();
     let frames_captured = (stitch_res.frame_shifts.len() as u32).saturating_add(1);
@@ -808,7 +808,7 @@ pub fn list_history(state: State<'_, AppState>) -> Result<Vec<HistoryEntryMeta>,
 }
 
 #[tauri::command]
-pub fn get_history_image_data_url(
+pub async fn get_history_image_data_url(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<String, SnipletError> {
@@ -842,7 +842,7 @@ pub async fn save_history_item(
 }
 
 #[tauri::command]
-pub fn pin_history_item(
+pub async fn pin_history_item(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
@@ -858,7 +858,7 @@ pub fn pin_history_item(
 }
 
 #[tauri::command]
-pub fn open_history_for_annotation(
+pub async fn open_history_for_annotation(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
@@ -909,17 +909,17 @@ pub fn delete_history_item(state: State<'_, AppState>, id: String) -> Result<(),
 }
 
 #[tauri::command]
-pub fn open_scroll_capture_mode(app: AppHandle) -> Result<(), SnipletError> {
+pub async fn open_scroll_capture_mode(app: AppHandle) -> Result<(), SnipletError> {
     trigger_capture_and_open_overlay(&app, CaptureSourceKind::Scroll, Some("scroll"))
 }
 
 #[tauri::command]
-pub fn trigger_region_capture_cmd(app: AppHandle) -> Result<(), SnipletError> {
+pub async fn trigger_region_capture_cmd(app: AppHandle) -> Result<(), SnipletError> {
     trigger_capture_and_open_overlay(&app, CaptureSourceKind::Region, None)
 }
 
 #[tauri::command]
-pub fn trigger_fullscreen_capture_cmd(app: AppHandle) -> Result<(), SnipletError> {
+pub async fn trigger_fullscreen_capture_cmd(app: AppHandle) -> Result<(), SnipletError> {
     trigger_capture_and_open_overlay(&app, CaptureSourceKind::Fullscreen, Some("annotate"))
 }
 
@@ -943,7 +943,7 @@ pub fn get_lifecycle_state(state: State<'_, AppState>) -> Result<LifecycleStatus
 }
 
 #[tauri::command]
-pub fn exit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), SnipletError> {
+pub async fn exit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), SnipletError> {
     let _ = pin::close_all_pins(&app, &state.pins);
     state.lifecycle.cleanup(Some(&app));
     app.exit(0);

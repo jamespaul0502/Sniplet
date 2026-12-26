@@ -163,9 +163,14 @@ pub fn run() {
                         }
                     }
                     "exit_app" => {
-                        let _ = pin::close_all_pins(handle, &state_tray.pins);
-                        lc_tray.cleanup(Some(handle));
-                        handle.exit(0);
+                        let h = handle.clone();
+                        let lc = Arc::clone(&lc_tray);
+                        let pins = Arc::clone(&state_tray.pins);
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let _ = pin::close_all_pins(&h, &pins);
+                            lc.cleanup(Some(&h));
+                            h.exit(0);
+                        });
                     }
                     _ => {}
                 }
