@@ -18,7 +18,9 @@ export type ToolKind = 'rect' | 'arrow' | 'brush' | 'text' | 'mosaic' | 'blur';
 
 export type EditorTool = ToolKind;
 
-export type MaskShape = 'rect' | 'circle' | 'ellipse' | 'brush';
+export type BrushTipShape = 'rect' | 'circle' | 'ellipse';
+
+export type MaskShape = BrushTipShape | 'brush';
 
 export interface RectOp {
   kind: 'rect';
@@ -203,7 +205,7 @@ export type IconName =
   | 'keyboard'
   | 'power';
 
-export type ScrollExportAction = 'copy' | 'save' | 'pin';
+export type ScrollExportAction = 'copy' | 'save' | 'pin' | 'annotate';
 
 export interface TauriErrorLike {
   code?: string;

@@ -901,15 +901,15 @@ fn frames_near_identical(a: &RgbaImageData, b: &RgbaImageData, scrollbar_margin:
         return true;
     }
     let overall = sum_abs as f64 / count as f64;
-    if overall > 1.2 {
+    if overall > 1.5 {
         return false;
     }
     let changed_ratio = changed_pixels as f64 / (h * cmp_w) as f64;
-    if changed_ratio > 0.015 {
+    if changed_ratio > 0.02 {
         return false;
     }
     for b_idx in 0..4 {
-        if bucket_cnt[b_idx] > 0 && (bucket_sum[b_idx] as f64 / bucket_cnt[b_idx] as f64) > 1.8 {
+        if bucket_cnt[b_idx] > 0 && (bucket_sum[b_idx] as f64 / bucket_cnt[b_idx] as f64) > 2.5 {
             return false;
         }
     }
@@ -1088,10 +1088,6 @@ impl ScrollCaptureSession {
                 &next,
                 config.scrollbar_margin,
             );
-            frames.push(next);
-            let count = frames.len() as u32;
-            self.frames_captured.store(count, Ordering::SeqCst);
-            self.status.lock().frames_captured = count;
 
             if near_same {
                 consecutive_identical += 1;
@@ -1100,6 +1096,10 @@ impl ScrollCaptureSession {
                 }
             } else {
                 consecutive_identical = 0;
+                frames.push(next);
+                let count = frames.len() as u32;
+                self.frames_captured.store(count, Ordering::SeqCst);
+                self.status.lock().frames_captured = count;
             }
         }
 

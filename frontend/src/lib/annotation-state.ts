@@ -119,17 +119,28 @@ function normalizeRotation(angle: number | undefined): number {
 }
 
 export function getMaskShape(op: MosaicOp | BlurOp): MaskShape {
-  if (op.shape === 'circle' || op.shape === 'ellipse' || op.shape === 'brush') {
+  if (op.shape === 'rect' || op.shape === 'circle' || op.shape === 'ellipse' || op.shape === 'brush') {
     return op.shape;
   }
   if (Array.isArray(op.points) && op.points.length > 0) {
-    return 'brush';
+    return 'circle';
   }
   return 'rect';
 }
 
 export function isMaskBrushOp(op: MosaicOp | BlurOp): boolean {
-  return getMaskShape(op) === 'brush' && Array.isArray(op.points) && op.points.length > 0;
+  return Array.isArray(op.points) && op.points.length > 0;
+}
+
+export function getMaskBrushTipExtents(
+  shape: MaskShape | undefined,
+  brushSize: number | undefined,
+): { rx: number; ry: number } {
+  const size = Math.max(8, Math.min(240, typeof brushSize === 'number' && Number.isFinite(brushSize) ? brushSize : 28));
+  if (shape === 'ellipse') {
+    return { rx: size * 0.72, ry: size * 0.38 };
+  }
+  return { rx: size * 0.5, ry: size * 0.5 };
 }
 
 export function isEditableShape(op: AnnotationOp): boolean {
@@ -137,9 +148,7 @@ export function isEditableShape(op: AnnotationOp): boolean {
     op.kind === 'rect' ||
     op.kind === 'arrow' ||
     op.kind === 'brush' ||
-    op.kind === 'text' ||
-    op.kind === 'mosaic' ||
-    op.kind === 'blur'
+    op.kind === 'text'
   );
 }
 
@@ -216,12 +225,13 @@ export function getOpBounds(op: AnnotationOp): OpBounds {
       const rot = normalizeRotation(op.rotation);
       if (isMaskBrushOp(op)) {
         const pts = op.points!;
-        const r = getMaskBrushRadius(op.brush_size);
+        const shape = getMaskShape(op);
+        const { rx, ry } = getMaskBrushTipExtents(shape, op.brush_size);
         const { minX, minY, maxX, maxY } = computePointsExtents(pts);
-        const x = minX - r;
-        const y = minY - r;
-        const width = maxX - minX + r * 2;
-        const height = maxY - minY + r * 2;
+        const x = minX - rx;
+        const y = minY - ry;
+        const width = maxX - minX + rx * 2;
+        const height = maxY - minY + ry * 2;
         return {
           x,
           y,
@@ -410,9 +420,10 @@ export function hitTestOp(op: AnnotationOp, pt: Point, tolerance = 8): boolean {
       const b = getOpBounds(op);
       const local = rotatePoint(pt, b.cx, b.cy, -b.rotation);
 
-      if (shape === 'brush' && op.points && op.points.length > 0) {
-        const radius = getMaskBrushRadius(op.brush_size) + tol;
-        return isPointWithinPolyline(local.x, local.y, op.points, radius);
+      if (isMaskBrushOp(op)) {
+        const { rx, ry } = getMaskBrushTipExtents(shape, op.brush_size);
+        const radius = Math.max(rx, ry) + tol;
+        return isPointWithinPolyline(local.x, local.y, op.points!, radius);
       }
       if (shape === 'circle') {
         const r = Math.min(b.width, b.height) / 2 + tol;
@@ -1193,7 +1204,6 @@ export function translateOpToCrop(
       return out;
     }
     case 'mosaic': {
-      const shape = getMaskShape(op);
       const rot = normalizeRotation(op.rotation);
       const out: MosaicOp = {
         kind: 'mosaic',
@@ -1203,20 +1213,19 @@ export function translateOpToCrop(
         height: Math.max(0, Math.round(op.height)),
         block_size: Math.max(2, Math.round(op.block_size ?? 10)),
       };
-      if (op.shape && op.shape !== 'rect') {
+      if (op.shape && (op.shape !== 'rect' || isMaskBrushOp(op))) {
         out.shape = op.shape;
       }
       if (Math.abs(rot) > ROTATION_EPS) {
         out.rotation = rot;
       }
-      if (shape === 'brush' && op.points && op.points.length > 0) {
-        out.points = op.points.map(([px, py]) => [Number(px) - ox, Number(py) - oy]);
-        out.brush_size = Math.max(8, Math.round(op.brush_size ?? 20));
+      if (isMaskBrushOp(op)) {
+        out.points = op.points!.map(([px, py]) => [Number(px) - ox, Number(py) - oy]);
+        out.brush_size = Math.max(8, Math.round(op.brush_size ?? 28));
       }
       return out;
     }
     case 'blur': {
-      const shape = getMaskShape(op);
       const rot = normalizeRotation(op.rotation);
       const out: BlurOp = {
         kind: 'blur',
@@ -1226,15 +1235,15 @@ export function translateOpToCrop(
         height: Math.max(0, Math.round(op.height)),
         radius: Math.max(1, Math.round(op.radius ?? 6)),
       };
-      if (op.shape && op.shape !== 'rect') {
+      if (op.shape && (op.shape !== 'rect' || isMaskBrushOp(op))) {
         out.shape = op.shape;
       }
       if (Math.abs(rot) > ROTATION_EPS) {
         out.rotation = rot;
       }
-      if (shape === 'brush' && op.points && op.points.length > 0) {
-        out.points = op.points.map(([px, py]) => [Number(px) - ox, Number(py) - oy]);
-        out.brush_size = Math.max(8, Math.round(op.brush_size ?? 20));
+      if (isMaskBrushOp(op)) {
+        out.points = op.points!.map(([px, py]) => [Number(px) - ox, Number(py) - oy]);
+        out.brush_size = Math.max(8, Math.round(op.brush_size ?? 28));
       }
       return out;
     }
@@ -1553,6 +1562,7 @@ function applyBoxBlurCanvas(
 function applyBrushMaskCanvas(
   ctx: CanvasRenderingContext2D | Canvas2DLike,
   points: readonly [number, number][],
+  shape: MaskShape,
   brushSize: number | undefined,
   rotation: number,
   mode: 'mosaic' | 'blur',
@@ -1578,12 +1588,13 @@ function applyBrushMaskCanvas(
     });
   }
 
-  const rStroke = getMaskBrushRadius(brushSize);
+  const { rx, ry } = getMaskBrushTipExtents(shape, brushSize);
   const { minX, minY, maxX, maxY } = computePointsExtents(effPoints);
-  const x0 = Math.max(0, Math.floor(minX - rStroke));
-  const y0 = Math.max(0, Math.floor(minY - rStroke));
-  const x1 = Math.min(cw, Math.ceil(maxX + rStroke));
-  const y1 = Math.min(ch, Math.ceil(maxY + rStroke));
+  const pad = mode === 'blur' ? Math.min(24, Math.max(1, Math.round(param || 6))) : 0;
+  const x0 = Math.max(0, Math.floor(minX - rx) - pad);
+  const y0 = Math.max(0, Math.floor(minY - ry) - pad);
+  const x1 = Math.min(cw, Math.ceil(maxX + rx) + pad);
+  const y1 = Math.min(ch, Math.ceil(maxY + ry) + pad);
   const w = x1 - x0;
   const h = y1 - y0;
   if (w <= 0 || h <= 0) return;
@@ -1598,17 +1609,83 @@ function applyBrushMaskCanvas(
   }
 
   const out = imgData.data;
-  for (let py = 0; py < h; py++) {
-    const cy = y0 + py + 0.5;
-    const rowBase = py * w;
-    for (let px = 0; px < w; px++) {
-      const cx = x0 + px + 0.5;
-      if (!isPointWithinPolyline(cx, cy, effPoints, rStroke)) {
-        const idx = (rowBase + px) * 4;
+
+  if (shape === 'rect' || shape === 'ellipse') {
+    const mask = new Uint8Array(w * h);
+    const step = Math.max(1, (shape === 'rect' ? rx : ry) * 0.25);
+    const invRxSq = rx > 0 ? 1 / (rx * rx) : 0;
+    const invRySq = ry > 0 ? 1 / (ry * ry) : 0;
+
+    const stampAt = (sx: number, sy: number) => {
+      const px0 = Math.max(0, Math.floor(sx - rx - x0));
+      const py0 = Math.max(0, Math.floor(sy - ry - y0));
+      const px1 = Math.min(w - 1, Math.ceil(sx + rx - x0));
+      const py1 = Math.min(h - 1, Math.ceil(sy + ry - y0));
+      if (shape === 'rect') {
+        for (let py = py0; py <= py1; py++) {
+          const cy = y0 + py + 0.5;
+          if (Math.abs(cy - sy) > ry) continue;
+          const rowBase = py * w;
+          for (let px = px0; px <= px1; px++) {
+            const cx = x0 + px + 0.5;
+            if (Math.abs(cx - sx) <= rx) {
+              mask[rowBase + px] = 1;
+            }
+          }
+        }
+      } else {
+        for (let py = py0; py <= py1; py++) {
+          const dy = y0 + py + 0.5 - sy;
+          const dyNorm = dy * dy * invRySq;
+          if (dyNorm > 1) continue;
+          const rowBase = py * w;
+          for (let px = px0; px <= px1; px++) {
+            const dx = x0 + px + 0.5 - sx;
+            if (dx * dx * invRxSq + dyNorm <= 1.0) {
+              mask[rowBase + px] = 1;
+            }
+          }
+        }
+      }
+    };
+
+    stampAt(effPoints[0][0], effPoints[0][1]);
+    for (let i = 1; i < effPoints.length; i++) {
+      const ax = effPoints[i - 1][0];
+      const ay = effPoints[i - 1][1];
+      const bx = effPoints[i][0];
+      const by = effPoints[i][1];
+      const dist = Math.hypot(bx - ax, by - ay);
+      const steps = Math.max(1, Math.ceil(dist / step));
+      for (let s = 1; s <= steps; s++) {
+        const t = s / steps;
+        stampAt(ax + (bx - ax) * t, ay + (by - ay) * t);
+      }
+    }
+
+    for (let i = 0; i < w * h; i++) {
+      if (mask[i] === 0) {
+        const idx = i * 4;
         out[idx] = orig[idx];
         out[idx + 1] = orig[idx + 1];
         out[idx + 2] = orig[idx + 2];
         out[idx + 3] = orig[idx + 3];
+      }
+    }
+  } else {
+    // Circular tip ('circle' or legacy 'brush'): exact continuous capsule distance <= rx
+    for (let py = 0; py < h; py++) {
+      const cy = y0 + py + 0.5;
+      const rowBase = py * w;
+      for (let px = 0; px < w; px++) {
+        const cx = x0 + px + 0.5;
+        if (!isPointWithinPolyline(cx, cy, effPoints, rx)) {
+          const idx = (rowBase + px) * 4;
+          out[idx] = orig[idx];
+          out[idx + 1] = orig[idx + 1];
+          out[idx + 2] = orig[idx + 2];
+          out[idx + 3] = orig[idx + 3];
+        }
       }
     }
   }
@@ -1862,8 +1939,8 @@ export function renderAnnotations(
         const shape = getMaskShape(op);
         const rot = normalizeRotation(op.rotation);
         const blockSize = op.block_size ?? 10;
-        if (shape === 'brush' && op.points && op.points.length > 0) {
-          applyBrushMaskCanvas(ctx, op.points, op.brush_size, rot, 'mosaic', blockSize);
+        if (isMaskBrushOp(op)) {
+          applyBrushMaskCanvas(ctx, op.points!, shape, op.brush_size, rot, 'mosaic', blockSize);
         } else if (shape === 'rect' && Math.abs(rot) <= ROTATION_EPS) {
           applyMosaicCanvas(ctx, op.x, op.y, op.width, op.height, blockSize);
         } else {
@@ -1876,8 +1953,8 @@ export function renderAnnotations(
         const shape = getMaskShape(op);
         const rot = normalizeRotation(op.rotation);
         const radius = op.radius ?? 6;
-        if (shape === 'brush' && op.points && op.points.length > 0) {
-          applyBrushMaskCanvas(ctx, op.points, op.brush_size, rot, 'blur', radius);
+        if (isMaskBrushOp(op)) {
+          applyBrushMaskCanvas(ctx, op.points!, shape, op.brush_size, rot, 'blur', radius);
         } else if (shape === 'rect' && Math.abs(rot) <= ROTATION_EPS) {
           applyBoxBlurCanvas(ctx, op.x, op.y, op.width, op.height, radius);
         } else {

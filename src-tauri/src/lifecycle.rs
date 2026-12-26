@@ -121,7 +121,13 @@ unsafe fn apply_multi_bindings_on_thread(
 
     for action in HotkeyAction::all() {
         let id = action.id();
-        match bindings.get(&action).copied().flatten() {
+        let active_spec = match action {
+            HotkeyAction::CaptureRegion | HotkeyAction::OpenHistory => {
+                bindings.get(&action).copied().flatten()
+            }
+            HotkeyAction::CaptureFullscreen | HotkeyAction::CaptureScroll => None,
+        };
+        match active_spec {
             Some(mut spec) => {
                 spec.modifiers |= MOD_NOREPEAT.0;
                 let shortcut = format_hotkey_spec(&spec);
@@ -685,18 +691,18 @@ pub fn load_embedded_tray_icon() -> Result<tauri::image::Image<'static>, Sniplet
 pub fn format_tray_capture_label(shortcut: &str) -> String {
     let s = shortcut.trim();
     if s.is_empty() {
-        "区域 / 窗口截图 (未绑定)".to_string()
+        "截图 (未绑定)".to_string()
     } else {
-        format!("区域 / 窗口截图 ({s})")
+        format!("截图 ({s})")
     }
 }
 
 pub fn format_tray_history_label(shortcut: &str) -> String {
     let s = shortcut.trim();
     if s.is_empty() {
-        "打开截图历史 (未绑定)".to_string()
+        "打开截图历史板 (未绑定)".to_string()
     } else {
-        format!("打开截图历史 ({s})")
+        format!("打开截图历史板 ({s})")
     }
 }
 
@@ -722,9 +728,6 @@ where
         true,
         None::<&str>,
     )?;
-    let item_fullscreen =
-        MenuItem::with_id(app, "capture_fullscreen", "全屏截图", true, None::<&str>)?;
-    let item_scroll = MenuItem::with_id(app, "scroll_capture", "滚动长截图", true, None::<&str>)?;
     let item_history = MenuItem::with_id(
         app,
         "open_history",
@@ -732,20 +735,9 @@ where
         true,
         None::<&str>,
     )?;
-    let item_settings = MenuItem::with_id(app, "open_settings", "设置...", true, None::<&str>)?;
     let item_exit = MenuItem::with_id(app, "exit_app", "退出 Sniplet", true, None::<&str>)?;
 
-    let menu = Menu::with_items(
-        app,
-        &[
-            &item_region,
-            &item_fullscreen,
-            &item_scroll,
-            &item_history,
-            &item_settings,
-            &item_exit,
-        ],
-    )?;
+    let menu = Menu::with_items(app, &[&item_region, &item_history, &item_exit])?;
 
     let icon = load_embedded_tray_icon()?;
     let action_cb = Arc::new(on_menu_action);

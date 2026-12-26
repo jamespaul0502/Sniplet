@@ -19,7 +19,7 @@ import {
   computeToolbarPosition,
   drawOpSelectionOverlay,
   getHandleCursor,
-  getMaskShape,
+  getMaskBrushTipExtents,
   getRectHandlePositions,
   hexToRgba,
   hitTestHandle,
@@ -27,7 +27,6 @@ import {
   hitTestRectHandle,
   isEditableShape,
   normalizeRect,
-  normalizeSquareRect,
   renderAnnotations,
   resizeRectByHandle,
   resolveMonitorClientBounds,
@@ -199,7 +198,7 @@ function findWindowAtCanvasPoint(pt: Point): Rect | null {
 
 function setSelectedOp(index: number) {
   const ops = annotationState.getOps();
-  if (index >= 0 && index < ops.length) {
+  if (index >= 0 && index < ops.length && isEditableShape(ops[index])) {
     selectedOpIndex.value = index;
     const op = ops[index];
     if (subbarOpen.value) {
@@ -209,24 +208,6 @@ function setSelectedOp(index: number) {
       toolSettings.value = {
         ...toolSettings.value,
         text: { ...toolSettings.value.text, fontSize: Math.max(10, Math.round(op.font_size ?? 24)) },
-      };
-    } else if (op.kind === 'mosaic') {
-      toolSettings.value = {
-        ...toolSettings.value,
-        mosaic: {
-          ...toolSettings.value.mosaic,
-          shape: getMaskShape(op),
-          blockSize: Math.max(4, Math.min(32, Math.round(op.block_size ?? 12))),
-        },
-      };
-    } else if (op.kind === 'blur') {
-      toolSettings.value = {
-        ...toolSettings.value,
-        blur: {
-          ...toolSettings.value.blur,
-          shape: getMaskShape(op),
-          radius: Math.max(2, Math.min(24, Math.round(op.radius ?? 8))),
-        },
       };
     }
   } else {
@@ -334,54 +315,10 @@ function onUpdateText(patch: Partial<PerToolSettings['text']>) {
 
 function onUpdateMosaic(patch: Partial<PerToolSettings['mosaic']>) {
   patchToolSettings('mosaic', patch);
-  if (patch.shape !== undefined) {
-    nextTick(() => positionFloatingElements());
-  }
-  applySelectedOpUpdate((op) => {
-    if (op.kind !== 'mosaic') return null;
-    const nextOp = { ...op };
-    if (patch.blockSize !== undefined) {
-      nextOp.block_size = patch.blockSize;
-    }
-    if (patch.brushSize !== undefined && getMaskShape(op) === 'brush') {
-      nextOp.brush_size = patch.brushSize;
-    }
-    if (patch.shape !== undefined && patch.shape !== 'brush' && getMaskShape(op) !== 'brush') {
-      nextOp.shape = patch.shape;
-      if (patch.shape === 'circle') {
-        const side = Math.max(nextOp.width, nextOp.height);
-        nextOp.width = side;
-        nextOp.height = side;
-      }
-    }
-    return nextOp;
-  });
 }
 
 function onUpdateBlur(patch: Partial<PerToolSettings['blur']>) {
   patchToolSettings('blur', patch);
-  if (patch.shape !== undefined) {
-    nextTick(() => positionFloatingElements());
-  }
-  applySelectedOpUpdate((op) => {
-    if (op.kind !== 'blur') return null;
-    const nextOp = { ...op };
-    if (patch.radius !== undefined) {
-      nextOp.radius = patch.radius;
-    }
-    if (patch.brushSize !== undefined && getMaskShape(op) === 'brush') {
-      nextOp.brush_size = patch.brushSize;
-    }
-    if (patch.shape !== undefined && patch.shape !== 'brush' && getMaskShape(op) !== 'brush') {
-      nextOp.shape = patch.shape;
-      if (patch.shape === 'circle') {
-        const side = Math.max(nextOp.width, nextOp.height);
-        nextOp.width = side;
-        nextOp.height = side;
-      }
-    }
-    return nextOp;
-  });
 }
 
 function getSafeMonitorClientBounds() {
@@ -811,6 +748,7 @@ async function handlePin() {
 
 async function handleStartScroll() {
   if (busy || !payload || !selection) return;
+  commitInlineText(false);
   busy = true;
   try {
     const screenRegion: Rect = {
@@ -826,6 +764,10 @@ async function handleStartScroll() {
   } finally {
     busy = false;
   }
+}
+
+async function handleStartScrollFromSelection() {
+  await handleStartScroll();
 }
 
 async function handleCancel() {
@@ -1092,52 +1034,32 @@ function onPointerDown(e: PointerEvent) {
         };
         break;
       case 'mosaic':
-        draftOp =
-          cfg.mosaic.shape === 'brush'
-            ? {
-                kind: 'mosaic',
-                x: pt.x,
-                y: pt.y,
-                width: 0,
-                height: 0,
-                shape: 'brush',
-                block_size: cfg.mosaic.blockSize,
-                points: [[pt.x, pt.y]],
-                brush_size: cfg.mosaic.brushSize,
-              }
-            : {
-                kind: 'mosaic',
-                x: pt.x,
-                y: pt.y,
-                width: 0,
-                height: 0,
-                shape: cfg.mosaic.shape,
-                block_size: cfg.mosaic.blockSize,
-              };
+        draftOp = {
+          kind: 'mosaic',
+          x: pt.x,
+          y: pt.y,
+          width: 0,
+          height: 0,
+          shape: cfg.mosaic.shape,
+          block_size: cfg.mosaic.blockSize,
+          points: [[pt.x, pt.y]],
+          brush_size: cfg.mosaic.brushSize,
+        };
+        syncMaskBrushBbox(draftOp);
         break;
       case 'blur':
-        draftOp =
-          cfg.blur.shape === 'brush'
-            ? {
-                kind: 'blur',
-                x: pt.x,
-                y: pt.y,
-                width: 0,
-                height: 0,
-                shape: 'brush',
-                radius: cfg.blur.radius,
-                points: [[pt.x, pt.y]],
-                brush_size: cfg.blur.brushSize,
-              }
-            : {
-                kind: 'blur',
-                x: pt.x,
-                y: pt.y,
-                width: 0,
-                height: 0,
-                shape: cfg.blur.shape,
-                radius: cfg.blur.radius,
-              };
+        draftOp = {
+          kind: 'blur',
+          x: pt.x,
+          y: pt.y,
+          width: 0,
+          height: 0,
+          shape: cfg.blur.shape,
+          radius: cfg.blur.radius,
+          points: [[pt.x, pt.y]],
+          brush_size: cfg.blur.brushSize,
+        };
+        syncMaskBrushBbox(draftOp);
         break;
     }
     renderScene();
@@ -1154,7 +1076,7 @@ function appendStrokePoint(points: Array<[number, number]>, pt: Point, minDist =
 function syncMaskBrushBbox(op: Extract<AnnotationOp, { kind: 'mosaic' | 'blur' }>) {
   const pts = op.points;
   if (!pts || pts.length === 0) return;
-  const r = Math.max(4, (op.brush_size ?? 26) / 2);
+  const { rx, ry } = getMaskBrushTipExtents(op.shape, op.brush_size);
   let minX = pts[0][0];
   let minY = pts[0][1];
   let maxX = pts[0][0];
@@ -1165,10 +1087,10 @@ function syncMaskBrushBbox(op: Extract<AnnotationOp, { kind: 'mosaic' | 'blur' }
     if (pts[i][0] > maxX) maxX = pts[i][0];
     if (pts[i][1] > maxY) maxY = pts[i][1];
   }
-  op.x = Math.round(minX - r);
-  op.y = Math.round(minY - r);
-  op.width = Math.max(1, Math.round(maxX - minX + r * 2));
-  op.height = Math.max(1, Math.round(maxY - minY + r * 2));
+  op.x = Math.round(minX - rx);
+  op.y = Math.round(minY - ry);
+  op.width = Math.max(1, Math.round(maxX - minX + rx * 2));
+  op.height = Math.max(1, Math.round(maxY - minY + ry * 2));
 }
 
 function onPointerMove(e: PointerEvent) {
@@ -1218,19 +1140,11 @@ function onPointerMove(e: PointerEvent) {
       draftOp.width = r.width;
       draftOp.height = r.height;
     } else if (draftOp.kind === 'mosaic' || draftOp.kind === 'blur') {
-      if (draftOp.points) {
-        appendStrokePoint(draftOp.points, pt, 2);
-        syncMaskBrushBbox(draftOp);
-      } else {
-        const r =
-          draftOp.shape === 'circle'
-            ? normalizeSquareRect(dragStart.x, dragStart.y, pt.x, pt.y)
-            : normalizeRect(dragStart.x, dragStart.y, pt.x, pt.y);
-        draftOp.x = r.x;
-        draftOp.y = r.y;
-        draftOp.width = r.width;
-        draftOp.height = r.height;
+      if (!draftOp.points) {
+        draftOp.points = [[dragStart.x, dragStart.y]];
       }
+      appendStrokePoint(draftOp.points, pt, 2);
+      syncMaskBrushBbox(draftOp);
     } else if (draftOp.kind === 'arrow') {
       draftOp.x2 = pt.x;
       draftOp.y2 = pt.y;
@@ -1349,7 +1263,11 @@ function onPointerUp(e: PointerEvent) {
               : draftOp.width >= 3 && draftOp.height >= 3;
     if (valid) {
       const count = annotationState.push(draftOp);
-      setSelectedOp(count - 1);
+      if (isEditableShape(draftOp)) {
+        setSelectedOp(count - 1);
+      } else {
+        setSelectedOp(-1);
+      }
       syncUndoRedo();
     }
     draftOp = null;
@@ -1652,6 +1570,7 @@ onBeforeUnmount(() => {
         :can-undo="canUndo"
         :can-redo="canRedo"
         :has-selection="hasSelectedOp"
+        :show-scroll-action="!isHistoryAnnotate"
         :with-overlay-ids="true"
         close-label="取消"
         @tool-click="onToolClick"
@@ -1665,6 +1584,7 @@ onBeforeUnmount(() => {
         @undo="handleUndo"
         @redo="handleRedo"
         @delete-selected="handleDeleteSelected"
+        @scroll-capture="handleStartScrollFromSelection"
         @pin="handlePin"
         @save="handleSave"
         @copy="handleCopy"

@@ -693,3 +693,41 @@ fn stitch_handles_cursor_blink_static_frames_without_failing() {
     assert_eq!(single_eff.width, frame_w);
     assert_eq!(single_eff.pixels, f0.pixels);
 }
+
+#[test]
+fn scroll_session_auto_stops_promptly_on_non_scrollable_static_region_without_error() {
+    // Capture a tiny static sub-region of the virtual screen with high max_frames (15).
+    // Even if nothing scrolls (bottom of page / non-scrollable), after 2 consecutive identical
+    // frames the session must stop promptly (well before 15 frames), mark finished=true, active=false,
+    // error=None, and return Ok with the captured frame (or if SendInput is blocked by OS sandbox,
+    // return the expected Win32Error cleanly with finished=true, active=false).
+    let vrect = sniplet_lib::capture::virtual_screen_rect().expect("virtual_screen_rect");
+    let region = RectI32 {
+        x: vrect.x,
+        y: vrect.y,
+        width: vrect.width.min(96),
+        height: vrect.height.min(96),
+    };
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let session = ScrollCaptureSession::with_options(region, 80, 15);
+    match session.run_blocking(stop_flag, &StitchConfig::default()) {
+        Ok((img, _meta)) => {
+            let st = session.status();
+            assert!(st.finished, "status.finished must be true after auto-stop");
+            assert!(!st.active, "status.active must be false after auto-stop");
+            assert!(st.error.is_none(), "status.error must be None on clean auto-stop");
+            assert!(
+                st.frames_captured < 15,
+                "auto-stop should terminate promptly before max_frames=15, got {}",
+                st.frames_captured
+            );
+            assert_eq!(img.width, region.width);
+            assert!(img.height >= region.height);
+        }
+        Err(SnipletError::Win32Error(msg)) if msg.contains("SendInput") => {
+            let st = session.status();
+            assert!(st.finished && !st.active);
+        }
+        Err(err) => panic!("unexpected error on static region auto-stop: {err:?}"),
+    }
+}

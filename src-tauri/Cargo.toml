@@ -1,6 +1,6 @@
 [package]
 name = "sniplet"
-version = "1.0.0"
+version = "1.1.0"
 description = "Sniplet desktop screenshot utility for Windows"
 authors = ["Sniplet"]
 edition = "2021"

@@ -49,12 +49,22 @@ fn normalize_shortcut_field(raw: &str) -> Result<String, SnipletError> {
     }
 }
 
+fn normalize_optional_legacy_shortcut_field(raw: &str) -> String {
+    match parse_hotkey_str(raw) {
+        Ok(Some(spec)) => format_hotkey_spec(&spec),
+        Ok(None) => String::new(),
+        Err(_) => raw.trim().to_string(),
+    }
+}
+
 fn normalize_settings(mut s: AppSettings) -> Result<AppSettings, SnipletError> {
     s.default_save_dir = s.default_save_dir.trim().to_string();
     s.history_dir = s.history_dir.trim().to_string();
     s.shortcuts.capture_region = normalize_shortcut_field(&s.shortcuts.capture_region)?;
-    s.shortcuts.capture_fullscreen = normalize_shortcut_field(&s.shortcuts.capture_fullscreen)?;
-    s.shortcuts.capture_scroll = normalize_shortcut_field(&s.shortcuts.capture_scroll)?;
+    s.shortcuts.capture_fullscreen =
+        normalize_optional_legacy_shortcut_field(&s.shortcuts.capture_fullscreen);
+    s.shortcuts.capture_scroll =
+        normalize_optional_legacy_shortcut_field(&s.shortcuts.capture_scroll);
     s.shortcuts.open_history = normalize_shortcut_field(&s.shortcuts.open_history)?;
     Ok(s)
 }
@@ -346,20 +356,15 @@ pub fn format_hotkey_spec(spec: &HotkeySpec) -> String {
 pub fn parse_shortcuts_bindings(
     shortcuts: &ShortcutsConfig,
 ) -> Result<HashMap<HotkeyAction, Option<HotkeySpec>>, SnipletError> {
-    let raw_pairs = [
+    let active_pairs = [
         (HotkeyAction::CaptureRegion, shortcuts.capture_region.as_str()),
-        (
-            HotkeyAction::CaptureFullscreen,
-            shortcuts.capture_fullscreen.as_str(),
-        ),
-        (HotkeyAction::CaptureScroll, shortcuts.capture_scroll.as_str()),
         (HotkeyAction::OpenHistory, shortcuts.open_history.as_str()),
     ];
 
     let mut map = HashMap::with_capacity(4);
     let mut seen: HashMap<(u32, u32), HotkeyAction> = HashMap::new();
 
-    for (action, raw) in raw_pairs {
+    for (action, raw) in active_pairs {
         let parsed = parse_hotkey_str(raw)?;
         if let Some(spec) = parsed {
             let key = (spec.modifiers, spec.vk);
@@ -375,6 +380,11 @@ pub fn parse_shortcuts_bindings(
         }
         map.insert(action, parsed);
     }
+
+    // Legacy fullscreen/scroll shortcuts are intentionally unbound so Sniplet only claims
+    // the 2 active global hotkeys (capture_region & open_history).
+    map.insert(HotkeyAction::CaptureFullscreen, None);
+    map.insert(HotkeyAction::CaptureScroll, None);
 
     Ok(map)
 }
@@ -518,7 +528,17 @@ mod tests {
         assert!(parse_hotkey_str("Ctrl+UnknownKey").is_err());
 
         let mut dup = ShortcutsConfig::default();
-        dup.capture_fullscreen = "f1".into();
+        dup.open_history = "f1".into();
         assert!(validate_shortcuts(&dup).is_err());
+
+        // Legacy hidden fullscreen/scroll fields do not cause conflicts with active hotkeys
+        let mut legacy_same = ShortcutsConfig::default();
+        legacy_same.capture_fullscreen = "f1".into();
+        legacy_same.capture_scroll = "f2".into();
+        let bindings = parse_shortcuts_bindings(&legacy_same).unwrap();
+        assert!(bindings.get(&HotkeyAction::CaptureRegion).unwrap().is_some());
+        assert!(bindings.get(&HotkeyAction::OpenHistory).unwrap().is_some());
+        assert!(bindings.get(&HotkeyAction::CaptureFullscreen).unwrap().is_none());
+        assert!(bindings.get(&HotkeyAction::CaptureScroll).unwrap().is_none());
     }
 }

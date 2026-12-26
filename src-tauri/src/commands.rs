@@ -61,6 +61,7 @@ pub struct LastStitchedResult {
     pub image: RgbaImageData,
     pub frames_captured: u32,
     pub recorded: bool,
+    pub recorded_entry_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -524,11 +525,11 @@ fn compute_scroll_hud_bounds_for_work_area(
     let margin = (12.0 * scale).round().max(8.0) as i32;
     let margin_double = (margin as u32).saturating_mul(2);
 
-    let desired_w = (580.0 * scale).round() as u32;
-    let desired_h = (260.0 * scale).round() as u32;
+    let desired_w = (380.0 * scale).round() as u32;
+    let desired_h = (150.0 * scale).round() as u32;
 
-    let max_w = work.width.saturating_sub(margin_double).max(work.width.min(320));
-    let max_h = work.height.saturating_sub(margin_double).max(work.height.min(180));
+    let max_w = work.width.saturating_sub(margin_double).max(work.width.min(280));
+    let max_h = work.height.saturating_sub(margin_double).max(work.height.min(130));
 
     let hud_w = desired_w.min(max_w).max(1);
     let hud_h = desired_h.min(max_h).max(1);
@@ -540,27 +541,33 @@ fn compute_scroll_hud_bounds_for_work_area(
 
     let max_x = (work_right - hud_w as i32).max(work_left);
     let max_y = (work_bottom - hud_h as i32).max(work_top);
-    let gap = (10.0 * scale).round() as i32;
+    let gap = (12.0 * scale).round() as i32;
 
     let preferred_x = (region.x + (region.width as i32 - hud_w as i32) / 2)
         .clamp(work_left, max_x);
-
     let below_y = region.y + region.height as i32 + gap;
     let above_y = region.y - hud_h as i32 - gap;
+    let right_x = region.x + region.width as i32 + gap;
+    let left_x = region.x - hud_w as i32 - gap;
 
-    let chosen_y = if below_y + hud_h as i32 <= work_bottom {
-        below_y.clamp(work_top, max_y)
+    let (chosen_x, chosen_y) = if below_y + hud_h as i32 <= work_bottom {
+        (preferred_x, below_y.clamp(work_top, max_y))
     } else if above_y >= work_top {
-        above_y.clamp(work_top, max_y)
+        (preferred_x, above_y.clamp(work_top, max_y))
+    } else if right_x + hud_w as i32 <= work_right {
+        (
+            right_x.clamp(work_left, max_x),
+            region.y.clamp(work_top, max_y),
+        )
+    } else if left_x >= work_left {
+        (
+            left_x.clamp(work_left, max_x),
+            region.y.clamp(work_top, max_y),
+        )
     } else {
-        max_y
-    };
-
-    let chosen_x = if chosen_y < region.y + region.height as i32
-        && chosen_y + hud_h as i32 > region.y
-    {
+        let fallback_y = max_y;
         let center_x = region.x + (region.width as i32) / 2;
-        if preferred_x <= center_x && preferred_x + hud_w as i32 >= center_x {
+        let fallback_x = if preferred_x <= center_x && preferred_x + hud_w as i32 >= center_x {
             let offset = (40.0 * scale).round() as i32;
             let right_try = center_x + offset;
             if right_try + hud_w as i32 <= work_right {
@@ -570,9 +577,8 @@ fn compute_scroll_hud_bounds_for_work_area(
             }
         } else {
             preferred_x
-        }
-    } else {
-        preferred_x
+        };
+        (fallback_x, fallback_y)
     };
 
     RectI32 {
@@ -649,10 +655,10 @@ pub fn open_scroll_hud(app: &AppHandle, region: Option<RectI32>) -> Result<(), S
             match target_mon {
                 Some(mon) => {
                     let scale = mon.scale_factor.clamp(0.75, 4.0);
-                    let w = ((580.0 * scale).round() as u32)
-                        .min(mon.work_area.width.saturating_sub(24).max(320));
-                    let h = ((260.0 * scale).round() as u32)
-                        .min(mon.work_area.height.saturating_sub(24).max(180));
+                    let w = ((380.0 * scale).round() as u32)
+                        .min(mon.work_area.width.saturating_sub(24).max(280));
+                    let h = ((150.0 * scale).round() as u32)
+                        .min(mon.work_area.height.saturating_sub(24).max(130));
                     RectI32 {
                         x: mon.work_area.x + ((mon.work_area.width as i32 - w as i32) / 2).max(12),
                         y: mon.work_area.y + 80,
@@ -663,8 +669,8 @@ pub fn open_scroll_hud(app: &AppHandle, region: Option<RectI32>) -> Result<(), S
                 None => RectI32 {
                     x: 120,
                     y: 120,
-                    width: 580,
-                    height: 260,
+                    width: 380,
+                    height: 150,
                 },
             }
         }
@@ -1469,6 +1475,7 @@ pub async fn stop_scroll_capture(
                 image: stitched_img,
                 frames_captured,
                 recorded: false,
+                recorded_entry_id: None,
             });
             Ok(ScrollCaptureStatus {
                 active: false,
@@ -1547,6 +1554,7 @@ pub async fn export_scroll_result(
                         image: stitched_img,
                         frames_captured,
                         recorded: false,
+                        recorded_entry_id: None,
                     });
                 }
             }
@@ -1560,32 +1568,47 @@ pub async fn export_scroll_result(
     .await??;
 
     let record_scroll_once =
-        |app_h: &AppHandle, st: &AppState, image: &RgbaImageData| -> Result<(), SnipletError> {
-            let should_record = {
+        |app_h: &AppHandle, st: &AppState, image: &RgbaImageData| -> Result<String, SnipletError> {
+            let existing = {
+                let guard = st.last_stitched.lock();
+                guard.as_ref().and_then(|r| r.recorded_entry_id.clone())
+            };
+            if let Some(id) = existing {
+                return Ok(id);
+            }
+            let meta = st.history.record(image, CaptureSourceKind::Scroll)?;
+            {
                 let mut guard = st.last_stitched.lock();
                 if let Some(ref mut r) = *guard {
-                    if !r.recorded {
-                        r.recorded = true;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
+                    r.recorded = true;
+                    r.recorded_entry_id = Some(meta.id.clone());
                 }
-            };
-            if should_record {
-                st.history.record(image, CaptureSourceKind::Scroll)?;
-                emit_history_updated(app_h);
             }
-            Ok(())
+            emit_history_updated(app_h);
+            Ok(meta.id)
         };
 
     match action.as_str() {
+        "annotate" => {
+            tauri::async_runtime::spawn_blocking(move || {
+                let entry_id = record_scroll_once(&app, &state_clone, &img)?;
+                if let Some(w) = app.get_webview_window("scroll") {
+                    let _ = w.hide();
+                }
+                open_or_focus_unified_history_window(
+                    &app,
+                    &state_clone,
+                    &entry_id,
+                    Some("annotate"),
+                )?;
+                Ok(Some(entry_id))
+            })
+            .await?
+        }
         "copy" => {
             tauri::async_runtime::spawn_blocking(move || {
                 capture::copy_image_to_clipboard(&img)?;
-                record_scroll_once(&app, &state_clone, &img)?;
+                let _ = record_scroll_once(&app, &state_clone, &img)?;
                 Ok(None)
             })
             .await?
@@ -1612,7 +1635,7 @@ pub async fn export_scroll_result(
             let saved_str = target_path.to_string_lossy().into_owned();
             tauri::async_runtime::spawn_blocking(move || {
                 save_image_with_quality(&img, &target_path, fmt, cfg.jpeg_quality)?;
-                record_scroll_once(&app, &state_clone, &img)?;
+                let _ = record_scroll_once(&app, &state_clone, &img)?;
                 Ok(Some(saved_str))
             })
             .await?
@@ -1637,7 +1660,7 @@ pub async fn export_scroll_result(
                     bounds,
                     cfg.pin_default_opacity,
                 )?;
-                record_scroll_once(&app, &state_clone, &img)?;
+                let _ = record_scroll_once(&app, &state_clone, &img)?;
                 Ok(Some(info.pin_id))
             })
             .await?
@@ -2371,8 +2394,8 @@ mod tests {
             height: 400,
         };
         let hud = compute_scroll_hud_bounds_for_work_area(region, work, 1.5);
-        assert_eq!(hud.width, 870);
-        assert_eq!(hud.height, 390);
+        assert_eq!(hud.width, 570);
+        assert_eq!(hud.height, 225);
         assert!(hud.x >= work.x + 18);
         assert!(hud.y >= work.y + 18);
         assert!(hud.x + hud.width as i32 <= work.x + work.width as i32 - 18);

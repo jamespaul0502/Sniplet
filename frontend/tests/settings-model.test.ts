@@ -36,8 +36,8 @@ describe('settings-model', () => {
       theme: 'system',
       shortcuts: {
         capture_region: 'F1',
-        capture_fullscreen: 'Ctrl+Alt+F',
-        capture_scroll: 'Ctrl+Alt+S',
+        capture_fullscreen: '',
+        capture_scroll: '',
         open_history: 'F2',
       },
       default_save_dir: '',
@@ -98,16 +98,25 @@ describe('settings-model', () => {
     }
   });
 
-  it('validateSettingsDraft detects duplicate shortcuts, invalid formats, and allows empty shortcuts', () => {
+  it('validateSettingsDraft detects duplicate shortcuts, invalid formats, and allows empty or unused fullscreen/scroll shortcuts', () => {
     const cleared = createDefaultSettings();
+    cleared.shortcuts.open_history = '';
+    cleared.shortcuts.capture_fullscreen = '';
     cleared.shortcuts.capture_scroll = '';
     expect(validateSettingsDraft(cleared)).toBeNull();
 
+    // Legacy non-empty fullscreen/scroll fields are ignored without conflict errors
+    const legacyUnused = createDefaultSettings();
+    legacyUnused.shortcuts.capture_fullscreen = 'F1';
+    legacyUnused.shortcuts.capture_scroll = 'F2';
+    expect(validateSettingsDraft(legacyUnused)).toBeNull();
+
     const exactDup = createDefaultSettings();
-    exactDup.shortcuts.capture_fullscreen = 'F1';
+    exactDup.shortcuts.open_history = 'F1';
     expect(validateSettingsDraft(exactDup)).toMatch(/冲突/);
 
     const normalizedDup = createDefaultSettings();
+    normalizedDup.shortcuts.capture_region = 'Ctrl+Alt+F';
     normalizedDup.shortcuts.open_history = 'alt+control+f';
     expect(validateSettingsDraft(normalizedDup)).toMatch(/Ctrl\+Alt\+F/);
 

@@ -1115,11 +1115,117 @@ fn draw_text(
     }
 }
 
-fn resolve_effective_mask_shape(shape: MaskShape, points: &[(f32, f32)]) -> MaskShape {
-    if shape == MaskShape::Rect && !points.is_empty() {
-        MaskShape::Brush
+/// Liang-Barsky parametric segment clipping against `[min_x, max_x] x [min_y, max_y]`.
+/// Returns clipped parameter interval `(t0, t1)` within `[0.0, 1.0]`, or `None` if disjoint.
+fn clip_segment_to_box(
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+) -> Option<(f64, f64)> {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+
+    let checks = [
+        (-dx, ax - min_x),
+        (dx, max_x - ax),
+        (-dy, ay - min_y),
+        (dy, max_y - ay),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    if t0 <= t1 {
+        Some((t0, t1))
     } else {
-        shape
+        None
+    }
+}
+
+fn stamp_rect_tip(
+    mask: &mut [bool],
+    bw: usize,
+    cx0: i32,
+    cy0: i32,
+    cx1: i32,
+    cy1: i32,
+    sx: f64,
+    sy: f64,
+    half: f64,
+) {
+    let lx0 = (sx - half - 0.5).ceil().max(cx0 as f64).min(cx1 as f64) as i32;
+    let lx1 = ((sx + half - 0.5).floor() + 1.0).max(cx0 as f64).min(cx1 as f64) as i32;
+    let ly0 = (sy - half - 0.5).ceil().max(cy0 as f64).min(cy1 as f64) as i32;
+    let ly1 = ((sy + half - 0.5).floor() + 1.0).max(cy0 as f64).min(cy1 as f64) as i32;
+    for py in ly0..ly1 {
+        let row = (py - cy0) as usize * bw;
+        for px in lx0..lx1 {
+            mask[row + (px - cx0) as usize] = true;
+        }
+    }
+}
+
+fn stamp_ellipse_tip(
+    mask: &mut [bool],
+    bw: usize,
+    cx0: i32,
+    cy0: i32,
+    cx1: i32,
+    cy1: i32,
+    sx: f64,
+    sy: f64,
+    rx: f64,
+    ry: f64,
+) {
+    let inv_rx = 1.0 / rx;
+    let inv_ry = 1.0 / ry;
+    let lx0 = (sx - rx - 1.0).floor().max(cx0 as f64).min(cx1 as f64) as i32;
+    let lx1 = (sx + rx + 1.0).ceil().max(cx0 as f64).min(cx1 as f64) as i32;
+    let ly0 = (sy - ry - 1.0).floor().max(cy0 as f64).min(cy1 as f64) as i32;
+    let ly1 = (sy + ry + 1.0).ceil().max(cy0 as f64).min(cy1 as f64) as i32;
+    for py in ly0..ly1 {
+        let ny = (py as f64 + 0.5 - sy) * inv_ry;
+        let ny2 = ny * ny;
+        if ny2 > 1.0 {
+            continue;
+        }
+        let row = (py - cy0) as usize * bw;
+        for px in lx0..lx1 {
+            let idx = row + (px - cx0) as usize;
+            if !mask[idx] {
+                let nx = (px as f64 + 0.5 - sx) * inv_rx;
+                if nx * nx + ny2 <= 1.0 {
+                    mask[idx] = true;
+                }
+            }
+        }
     }
 }
 
@@ -1128,6 +1234,7 @@ fn build_stroke_mask(
     img_h: u32,
     points: &[(f32, f32)],
     brush_size: u32,
+    shape: MaskShape,
     rotation: f32,
 ) -> Option<(i32, i32, i32, i32, Vec<bool>)> {
     if points.is_empty() || img_w == 0 || img_h == 0 {
@@ -1186,8 +1293,14 @@ fn build_stroke_mask(
     };
 
     let max_bs = img_w.max(img_h).max(8).saturating_mul(2);
-    let radius_stroke = (brush_size.clamp(8, max_bs) as f64) * 0.5;
-    let margin = radius_stroke + 1.0;
+    let bs = brush_size.clamp(8, max_bs) as f64;
+    let (rx, ry) = match shape {
+        MaskShape::Rect => (bs * 0.5, bs * 0.5),
+        MaskShape::Ellipse => (bs * 0.72, bs * 0.38),
+        MaskShape::Circle | MaskShape::Brush => (bs * 0.5, bs * 0.5),
+    };
+    let margin_x = rx.ceil() + 1.0;
+    let margin_y = ry.ceil() + 1.0;
 
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
@@ -1209,10 +1322,10 @@ fn build_stroke_mask(
         return None;
     }
 
-    let cx0 = (min_x - margin).floor().max(0.0).min(img_w as f64) as i32;
-    let cy0 = (min_y - margin).floor().max(0.0).min(img_h as f64) as i32;
-    let cx1 = (max_x + margin).ceil().max(0.0).min(img_w as f64) as i32;
-    let cy1 = (max_y + margin).ceil().max(0.0).min(img_h as f64) as i32;
+    let cx0 = (min_x - margin_x).floor().max(0.0).min(img_w as f64) as i32;
+    let cy0 = (min_y - margin_y).floor().max(0.0).min(img_h as f64) as i32;
+    let cx1 = (max_x + margin_x).ceil().max(0.0).min(img_w as f64) as i32;
+    let cy1 = (max_y + margin_y).ceil().max(0.0).min(img_h as f64) as i32;
     if cx1 <= cx0 || cy1 <= cy0 {
         return None;
     }
@@ -1221,45 +1334,107 @@ fn build_stroke_mask(
     let bh = (cy1 - cy0) as usize;
     let mut mask = vec![false; bw * bh];
 
-    if pts.len() == 1 {
-        let sx = pts[0].0 as f64;
-        let sy = pts[0].1 as f64;
-        if sx.is_finite() && sy.is_finite() {
-            let lx0 = (sx - margin).floor().max(cx0 as f64).min(cx1 as f64) as i32;
-            let lx1 = (sx + margin).ceil().max(cx0 as f64).min(cx1 as f64) as i32;
-            let ly0 = (sy - margin).floor().max(cy0 as f64).min(cy1 as f64) as i32;
-            let ly1 = (sy + margin).ceil().max(cy0 as f64).min(cy1 as f64) as i32;
-            for py in ly0..ly1 {
-                let cy = py as f64 + 0.5;
-                for px in lx0..lx1 {
-                    if dist_point_to_segment(px as f64 + 0.5, cy, sx, sy, sx, sy) <= radius_stroke {
-                        mask[(py - cy0) as usize * bw + (px - cx0) as usize] = true;
+    match shape {
+        MaskShape::Circle | MaskShape::Brush => {
+            let radius_stroke = rx;
+            if pts.len() == 1 {
+                let sx = pts[0].0 as f64;
+                let sy = pts[0].1 as f64;
+                if sx.is_finite() && sy.is_finite() {
+                    let lx0 = (sx - margin_x).floor().max(cx0 as f64).min(cx1 as f64) as i32;
+                    let lx1 = (sx + margin_x).ceil().max(cx0 as f64).min(cx1 as f64) as i32;
+                    let ly0 = (sy - margin_y).floor().max(cy0 as f64).min(cy1 as f64) as i32;
+                    let ly1 = (sy + margin_y).ceil().max(cy0 as f64).min(cy1 as f64) as i32;
+                    for py in ly0..ly1 {
+                        let cy = py as f64 + 0.5;
+                        for px in lx0..lx1 {
+                            if dist_point_to_segment(px as f64 + 0.5, cy, sx, sy, sx, sy)
+                                <= radius_stroke
+                            {
+                                mask[(py - cy0) as usize * bw + (px - cx0) as usize] = true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for seg in pts.windows(2) {
+                    let ax = seg[0].0 as f64;
+                    let ay = seg[0].1 as f64;
+                    let bx = seg[1].0 as f64;
+                    let by = seg[1].1 as f64;
+                    if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
+                        continue;
+                    }
+                    let lx0 = (ax.min(bx) - margin_x).floor().max(cx0 as f64).min(cx1 as f64) as i32;
+                    let ly0 = (ay.min(by) - margin_y).floor().max(cy0 as f64).min(cy1 as f64) as i32;
+                    let lx1 = (ax.max(bx) + margin_x).ceil().max(cx0 as f64).min(cx1 as f64) as i32;
+                    let ly1 = (ay.max(by) + margin_y).ceil().max(cy0 as f64).min(cy1 as f64) as i32;
+                    for py in ly0..ly1 {
+                        let cy = py as f64 + 0.5;
+                        for px in lx0..lx1 {
+                            let idx = (py - cy0) as usize * bw + (px - cx0) as usize;
+                            if !mask[idx]
+                                && dist_point_to_segment(px as f64 + 0.5, cy, ax, ay, bx, by)
+                                    <= radius_stroke
+                            {
+                                mask[idx] = true;
+                            }
+                        }
                     }
                 }
             }
         }
-    } else {
-        for seg in pts.windows(2) {
-            let ax = seg[0].0 as f64;
-            let ay = seg[0].1 as f64;
-            let bx = seg[1].0 as f64;
-            let by = seg[1].1 as f64;
-            if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
-                continue;
-            }
-            let lx0 = (ax.min(bx) - margin).floor().max(cx0 as f64).min(cx1 as f64) as i32;
-            let ly0 = (ay.min(by) - margin).floor().max(cy0 as f64).min(cy1 as f64) as i32;
-            let lx1 = (ax.max(bx) + margin).ceil().max(cx0 as f64).min(cx1 as f64) as i32;
-            let ly1 = (ay.max(by) + margin).ceil().max(cy0 as f64).min(cy1 as f64) as i32;
-            for py in ly0..ly1 {
-                let cy = py as f64 + 0.5;
-                for px in lx0..lx1 {
-                    let idx = (py - cy0) as usize * bw + (px - cx0) as usize;
-                    if !mask[idx]
-                        && dist_point_to_segment(px as f64 + 0.5, cy, ax, ay, bx, by)
-                            <= radius_stroke
-                    {
-                        mask[idx] = true;
+        MaskShape::Rect | MaskShape::Ellipse => {
+            let clip_min_x = (cx0 as f64) - margin_x;
+            let clip_min_y = (cy0 as f64) - margin_y;
+            let clip_max_x = (cx1 as f64) + margin_x;
+            let clip_max_y = (cy1 as f64) + margin_y;
+            let step_px = (ry * 0.25).max(1.0);
+            let max_steps = (((img_w.max(img_h) as f64) * 4.0) / step_px).ceil().clamp(64.0, 4096.0) as usize;
+
+            if pts.len() == 1 {
+                let sx = pts[0].0 as f64;
+                let sy = pts[0].1 as f64;
+                if sx.is_finite() && sy.is_finite() {
+                    if shape == MaskShape::Rect {
+                        stamp_rect_tip(&mut mask, bw, cx0, cy0, cx1, cy1, sx, sy, rx);
+                    } else {
+                        stamp_ellipse_tip(&mut mask, bw, cx0, cy0, cx1, cy1, sx, sy, rx, ry);
+                    }
+                }
+            } else {
+                for seg in pts.windows(2) {
+                    let ax = seg[0].0 as f64;
+                    let ay = seg[0].1 as f64;
+                    let bx = seg[1].0 as f64;
+                    let by = seg[1].1 as f64;
+                    if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
+                        continue;
+                    }
+                    let Some((t0, t1)) = clip_segment_to_box(
+                        ax, ay, bx, by, clip_min_x, clip_min_y, clip_max_x, clip_max_y,
+                    ) else {
+                        continue;
+                    };
+                    let sx0 = ax + (bx - ax) * t0;
+                    let sy0 = ay + (by - ay) * t0;
+                    let sx1 = ax + (bx - ax) * t1;
+                    let sy1 = ay + (by - ay) * t1;
+                    let seg_len = (sx1 - sx0).hypot(sy1 - sy0);
+                    let steps = if seg_len <= 1e-6 {
+                        0usize
+                    } else {
+                        ((seg_len / step_px).ceil() as usize).min(max_steps)
+                    };
+                    for k in 0..=steps {
+                        let frac = if steps == 0 { 0.0 } else { (k as f64) / (steps as f64) };
+                        let sx = sx0 + (sx1 - sx0) * frac;
+                        let sy = sy0 + (sy1 - sy0) * frac;
+                        if shape == MaskShape::Rect {
+                            stamp_rect_tip(&mut mask, bw, cx0, cy0, cx1, cy1, sx, sy, rx);
+                        } else {
+                            stamp_ellipse_tip(&mut mask, bw, cx0, cy0, cx1, cy1, sx, sy, rx, ry);
+                        }
                     }
                 }
             }
@@ -1437,19 +1612,17 @@ fn draw_mosaic(
     points: &[(f32, f32)],
     brush_size: u32,
 ) {
-    let eff_shape = resolve_effective_mask_shape(shape, points);
     let theta = sanitize_rotation(rotation);
 
-    if eff_shape == MaskShape::Rect && theta == 0.0 {
+    if points.is_empty() && shape == MaskShape::Rect && theta == 0.0 {
         draw_mosaic_rect(pixels, img_w, img_h, x, y, width, height, block_size);
         return;
     }
 
-    let mask_opt = match eff_shape {
-        MaskShape::Brush => build_stroke_mask(img_w, img_h, points, brush_size, rotation),
-        MaskShape::Rect | MaskShape::Circle | MaskShape::Ellipse => {
-            build_geom_mask(img_w, img_h, x, y, width, height, eff_shape, rotation)
-        }
+    let mask_opt = if !points.is_empty() {
+        build_stroke_mask(img_w, img_h, points, brush_size, shape, rotation)
+    } else {
+        build_geom_mask(img_w, img_h, x, y, width, height, shape, rotation)
     };
     let Some((cx0, cy0, cx1, cy1, mask)) = mask_opt else {
         return;
@@ -1647,19 +1820,17 @@ fn draw_blur(
     points: &[(f32, f32)],
     brush_size: u32,
 ) {
-    let eff_shape = resolve_effective_mask_shape(shape, points);
     let theta = sanitize_rotation(rotation);
 
-    if eff_shape == MaskShape::Rect && theta == 0.0 {
+    if points.is_empty() && shape == MaskShape::Rect && theta == 0.0 {
         draw_blur_rect(pixels, img_w, img_h, x, y, width, height, radius);
         return;
     }
 
-    let mask_opt = match eff_shape {
-        MaskShape::Brush => build_stroke_mask(img_w, img_h, points, brush_size, rotation),
-        MaskShape::Rect | MaskShape::Circle | MaskShape::Ellipse => {
-            build_geom_mask(img_w, img_h, x, y, width, height, eff_shape, rotation)
-        }
+    let mask_opt = if !points.is_empty() {
+        build_stroke_mask(img_w, img_h, points, brush_size, shape, rotation)
+    } else {
+        build_geom_mask(img_w, img_h, x, y, width, height, shape, rotation)
     };
     let Some((cx0, cy0, cx1, cy1, mask)) = mask_opt else {
         return;

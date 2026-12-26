@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use tauri::{Manager, RunEvent, WindowEvent};
 
 use crate::commands::AppState;
 use crate::lifecycle::{
@@ -147,29 +147,12 @@ pub fn run() {
                             );
                         });
                     }
-                    HotkeyAction::CaptureFullscreen => {
-                        tauri::async_runtime::spawn_blocking(move || {
-                            let _ = commands::trigger_capture_and_open_overlay(
-                                &h,
-                                CaptureSourceKind::Fullscreen,
-                                Some("annotate"),
-                            );
-                        });
-                    }
-                    HotkeyAction::CaptureScroll => {
-                        tauri::async_runtime::spawn_blocking(move || {
-                            let _ = commands::trigger_capture_and_open_overlay(
-                                &h,
-                                CaptureSourceKind::Scroll,
-                                Some("scroll"),
-                            );
-                        });
-                    }
                     HotkeyAction::OpenHistory => {
                         if let Some(main_win) = h.get_webview_window("main") {
                             commands::show_main_window_clean(&main_win);
                         }
                     }
+                    HotkeyAction::CaptureFullscreen | HotkeyAction::CaptureScroll => {}
                 }
             })
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
@@ -194,36 +177,10 @@ pub fn run() {
                             );
                         });
                     }
-                    "capture_fullscreen" => {
-                        let h = handle.clone();
-                        tauri::async_runtime::spawn_blocking(move || {
-                            let _ = commands::trigger_capture_and_open_overlay(
-                                &h,
-                                CaptureSourceKind::Fullscreen,
-                                Some("annotate"),
-                            );
-                        });
-                    }
-                    "scroll_capture" => {
-                        let h = handle.clone();
-                        tauri::async_runtime::spawn_blocking(move || {
-                            let _ = commands::trigger_capture_and_open_overlay(
-                                &h,
-                                CaptureSourceKind::Scroll,
-                                Some("scroll"),
-                            );
-                        });
-                    }
                     "open_history" => {
                         if let Some(main_win) = handle.get_webview_window("main") {
                             commands::show_main_window_clean(&main_win);
                         }
-                    }
-                    "open_settings" => {
-                        if let Some(main_win) = handle.get_webview_window("main") {
-                            commands::show_main_window_clean(&main_win);
-                        }
-                        let _ = handle.emit_to("main", "sniplet://open-settings", ());
                     }
                     "exit_app" => {
                         let h = handle.clone();

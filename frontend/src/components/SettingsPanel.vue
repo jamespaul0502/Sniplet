@@ -3,7 +3,6 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import AppleIcon from './AppleIcon.vue';
 import {
   HOTKEY_ACTION_LABELS,
-  HOTKEY_ACTION_ORDER,
   createDefaultSettings,
   keyboardEventToHotkeyString,
   normalizeThemeMode,
@@ -32,6 +31,13 @@ const THEME_OPTIONS: Array<{ mode: ThemeMode; label: string; icon: IconName }> =
   { mode: 'light', label: '浅色', icon: 'sun' },
   { mode: 'dark', label: '深色', icon: 'moon' },
 ];
+
+const VISIBLE_HOTKEY_ACTIONS: readonly HotkeyActionKey[] = ['capture_region', 'open_history'];
+
+const VISIBLE_HOTKEY_LABELS: Partial<Record<HotkeyActionKey, string>> = {
+  capture_region: '截图',
+  open_history: '打开截图历史板',
+};
 
 const props = defineProps<{
   open: boolean;
@@ -426,9 +432,9 @@ onBeforeUnmount(() => {
               <div v-if="recorderHint" class="settings-inline-hint">{{ recorderHint }}</div>
 
               <div class="settings-rows">
-                <div v-for="action in HOTKEY_ACTION_ORDER" :key="action" class="settings-row">
+                <div v-for="action in VISIBLE_HOTKEY_ACTIONS" :key="action" class="settings-row">
                   <label :for="`shortcut-${action}`" class="settings-label">
-                    {{ HOTKEY_ACTION_LABELS[action] }}
+                    {{ VISIBLE_HOTKEY_LABELS[action] || HOTKEY_ACTION_LABELS[action] }}
                   </label>
                   <div class="settings-shortcut-ctrl">
                     <input

@@ -23,7 +23,7 @@ import {
   resolvePreviewIdAfterDelete,
   stepLightboxZoom,
 } from '../src/views/PreviewView.vue';
-import { formatFriendlyScrollError } from '../src/views/ScrollView.vue';
+import { formatFriendlyScrollError, shouldAutoHandoffScroll } from '../src/views/ScrollView.vue';
 import type { HistoryEntry } from '../src/types/sniplet';
 
 function makeEntries(total: number): HistoryEntry[] {
@@ -180,7 +180,46 @@ describe('unified preview & annotate window, theme & titlebar helpers', () => {
   });
 });
 
-describe('scroll HUD error formatting', () => {
+describe('scroll HUD error formatting & auto-handoff', () => {
+  it('shouldAutoHandoffScroll triggers once when capture finishes without error', () => {
+    expect(
+      shouldAutoHandoffScroll(
+        { active: false, finished: true, frames_captured: 4, error: null },
+        false,
+        false,
+      ),
+    ).toBe(true);
+    expect(
+      shouldAutoHandoffScroll(
+        { active: true, finished: false, frames_captured: 2, error: null },
+        false,
+        false,
+      ),
+    ).toBe(false);
+    expect(
+      shouldAutoHandoffScroll(
+        { active: false, finished: true, frames_captured: 2, error: 'stitch failed' },
+        false,
+        false,
+      ),
+    ).toBe(false);
+    expect(
+      shouldAutoHandoffScroll(
+        { active: false, finished: true, frames_captured: 4, error: null },
+        true,
+        false,
+      ),
+    ).toBe(false);
+    expect(
+      shouldAutoHandoffScroll(
+        { active: false, finished: true, frames_captured: 4, error: null },
+        false,
+        true,
+      ),
+    ).toBe(false);
+    expect(shouldAutoHandoffScroll(null, false, false)).toBe(false);
+  });
+
   it('formatFriendlyScrollError translates technical stitch and state errors to Chinese', () => {
     expect(
       formatFriendlyScrollError(

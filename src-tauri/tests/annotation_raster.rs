@@ -687,3 +687,144 @@ fn four_shape_and_rotated_mosaic_and_blur_respect_masks_and_undo_restores_exact_
     while stack.undo().is_some() {}
     assert_eq!(rasterize(&base, stack.ops()).pixels, base.pixels);
 }
+
+#[test]
+fn brush_tip_shapes_rect_circle_and_ellipse_paint_distinct_masks_and_undo_restores() {
+    let base = build_textured_base(240, 200);
+    let mut stack = AnnotationStack::new();
+
+    // Use a high-contrast 2x2 checkerboard base region for deterministic single-point tip verification
+    // centered at (80, 80) with brush_size = 40:
+    // - Rect tip: half = 20 -> covers [60..100, 60..100], including sharp corner (62, 62)!
+    // - Circle tip: r = 20 -> corner (62, 62) is at dist sqrt(18^2 + 18^2) = 25.45 > 20 -> UNTOUCHED!
+    // - Ellipse tip: rx = 28.8, ry = 15.2 -> horizontal arm (106, 80) is INSIDE (26/28.8 < 1),
+    //   vertical arm (80, 98) is OUTSIDE (18/15.2 > 1)!
+    let mut checker = base.clone();
+    for y in 20..160u32 {
+        for x in 20..220u32 {
+            let v = if ((x + y) & 1) == 0 { 15u8 } else { 240u8 };
+            let i = ((y * checker.width + x) * 4) as usize;
+            checker.pixels[i] = v;
+            checker.pixels[i + 1] = v;
+            checker.pixels[i + 2] = v;
+            checker.pixels[i + 3] = 255;
+        }
+    }
+
+    // 1. Single-point Rect brush tip (Mosaic)
+    let rect_tip_mosaic = AnnotationOp::Mosaic {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        block_size: 8,
+        shape: MaskShape::Rect,
+        rotation: 0.0,
+        points: vec![(80.0, 80.0)],
+        brush_size: 40,
+    };
+    let rt_img = rasterize(&checker, &[rect_tip_mosaic.clone()]);
+    assert_ne!(px(&rt_img, 80, 80), px(&checker, 80, 80), "rect tip center must be mosaicked");
+    assert_ne!(
+        px(&rt_img, 62, 62),
+        px(&checker, 62, 62),
+        "rect square tip must cover sharp corner (62, 62)"
+    );
+    assert_eq!(px(&rt_img, 58, 58), px(&checker, 58, 58), "outside rect tip must stay untouched");
+
+    // 2. Single-point Circle brush tip (Mosaic)
+    let circle_tip_mosaic = AnnotationOp::Mosaic {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        block_size: 8,
+        shape: MaskShape::Circle,
+        rotation: 0.0,
+        points: vec![(80.0, 80.0)],
+        brush_size: 40,
+    };
+    let ct_img = rasterize(&checker, &[circle_tip_mosaic.clone()]);
+    assert_ne!(px(&ct_img, 80, 80), px(&checker, 80, 80), "circle tip center must be mosaicked");
+    assert_eq!(
+        px(&ct_img, 62, 62),
+        px(&checker, 62, 62),
+        "circle round tip must leave square corner (62, 62) untouched"
+    );
+
+    // 3. Single-point Ellipse brush tip (Blur): rx = 40*0.72 = 28.8, ry = 40*0.38 = 15.2
+    let ellipse_tip_blur = AnnotationOp::Blur {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        radius: 4,
+        shape: MaskShape::Ellipse,
+        rotation: 0.0,
+        points: vec![(80.0, 80.0)],
+        brush_size: 40,
+    };
+    let et_img = rasterize(&checker, &[ellipse_tip_blur.clone()]);
+    assert_ne!(
+        px(&et_img, 106, 80),
+        px(&checker, 106, 80),
+        "ellipse horizontal tip must cover wide horizontal offset (106, 80)"
+    );
+    assert_eq!(
+        px(&et_img, 80, 98),
+        px(&checker, 80, 98),
+        "ellipse horizontal tip must leave vertical offset (80, 98) untouched"
+    );
+
+    // 4. Fast multi-point stroke with Rect & Ellipse tips leaves zero gaps along segment
+    let rect_stroke_blur = AnnotationOp::Blur {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        radius: 4,
+        shape: MaskShape::Rect,
+        rotation: 0.0,
+        points: vec![(40.0, 120.0), (180.0, 120.0)],
+        brush_size: 20,
+    };
+    let rs_img = rasterize(&checker, &[rect_stroke_blur.clone()]);
+    for x in (42..178).step_by(5) {
+        assert_ne!(
+            px(&rs_img, x, 120),
+            px(&checker, x, 120),
+            "rect tip stroke must have zero gap at x={x}"
+        );
+    }
+    assert_eq!(px(&rs_img, 110, 105), px(&checker, 110, 105));
+
+    let ellipse_stroke_mosaic = AnnotationOp::Mosaic {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        block_size: 6,
+        shape: MaskShape::Ellipse,
+        rotation: 0.0,
+        points: vec![(40.0, 50.0), (180.0, 50.0)],
+        brush_size: 24,
+    };
+    let es_img = rasterize(&checker, &[ellipse_stroke_mosaic.clone()]);
+    for x in (42..178).step_by(5) {
+        assert_ne!(
+            px(&es_img, x, 50),
+            px(&checker, x, 50),
+            "ellipse tip stroke must have zero gap at x={x}"
+        );
+    }
+
+    // 5. Undo restores exact bytes
+    stack.push(rect_tip_mosaic);
+    stack.push(circle_tip_mosaic);
+    stack.push(ellipse_tip_blur);
+    stack.push(rect_stroke_blur);
+    stack.push(ellipse_stroke_mosaic);
+    assert_ne!(rasterize(&checker, stack.ops()).pixels, checker.pixels);
+    while stack.undo().is_some() {}
+    assert_eq!(rasterize(&checker, stack.ops()).pixels, checker.pixels);
+}

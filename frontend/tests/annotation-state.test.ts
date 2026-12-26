@@ -672,75 +672,16 @@ describe('annotation-state', () => {
     expect(ctxB.backing[(60 * 100 + 20) * 4]).toBe(origM[(60 * 100 + 20) * 4]);
   });
 
-  it('4-shape editable mosaic & blur (rect, circle, ellipse, brush) + rotation support rendering, hit-testing, 1:1 circle lock, and crop translation', () => {
-    // All 6 annotation kinds are editable
-    expect(isEditableShape({ kind: 'mosaic', x: 0, y: 0, width: 20, height: 20, block_size: 8 })).toBe(true);
-    expect(isEditableShape({ kind: 'blur', x: 0, y: 0, width: 20, height: 20, radius: 6 })).toBe(true);
+  it('mosaic & blur are non-editable while rect/arrow/brush/text are editable, and all 3 brush-tip shapes (rect, circle, ellipse) render distinct masked strokes cleanly', () => {
+    // Only rect, arrow, brush, text are editable; mosaic & blur are strictly non-editable!
+    expect(isEditableShape({ kind: 'rect', x: 0, y: 0, width: 20, height: 20, color: '#ff3b30', stroke_width: 2, filled: false })).toBe(true);
+    expect(isEditableShape({ kind: 'arrow', x1: 0, y1: 0, x2: 20, y2: 20, color: '#ff3b30', stroke_width: 2 })).toBe(true);
+    expect(isEditableShape({ kind: 'brush', points: [[0, 0], [10, 10]], color: '#ff3b30', stroke_width: 2 })).toBe(true);
+    expect(isEditableShape({ kind: 'text', x: 0, y: 0, text: 'Hi', color: '#ff3b30', font_size: 20 })).toBe(true);
+    expect(isEditableShape({ kind: 'mosaic', x: 0, y: 0, width: 20, height: 20, block_size: 8 })).toBe(false);
+    expect(isEditableShape({ kind: 'blur', x: 0, y: 0, width: 20, height: 20, radius: 6 })).toBe(false);
 
-    // normalizeSquareRect enforces 1:1 square regardless of drag direction
-    expect(normalizeSquareRect(100, 100, 150, 120)).toEqual({ x: 100, y: 100, width: 50, height: 50 });
-    expect(normalizeSquareRect(100, 100, 60, 80)).toEqual({ x: 60, y: 60, width: 40, height: 40 });
-
-    const circleMosaic: AnnotationOp = {
-      kind: 'mosaic',
-      x: 20,
-      y: 20,
-      width: 60,
-      height: 60,
-      block_size: 8,
-      shape: 'circle',
-    };
-    expect(getMaskShape(circleMosaic)).toBe('circle');
-    // Hit inside circle (50, 50) -> true; hit bbox corner (21, 21) -> false (distance from (50,50) is ~41 > 30+2)
-    expect(hitTestOp(circleMosaic, { x: 50, y: 50 }, 2)).toBe(true);
-    expect(hitTestOp(circleMosaic, { x: 21, y: 21 }, 2)).toBe(false);
-
-    // Resizing a circle via corner or edge maintains 1:1 aspect ratio
-    const resizedCircle = transformOp(circleMosaic, 'se', { x: 80, y: 80 }, { x: 120, y: 95 });
-    expect(resizedCircle.kind === 'mosaic' && resizedCircle.width).toBe(100);
-    expect(resizedCircle.kind === 'mosaic' && resizedCircle.height).toBe(100);
-
-    // Ellipse hit-test & rotation
-    const ellipseBlur: AnnotationOp = {
-      kind: 'blur',
-      x: 10,
-      y: 30,
-      width: 80,
-      height: 40,
-      radius: 4,
-      shape: 'ellipse',
-      rotation: Math.PI / 2,
-    };
-    // Center is (50, 50). Rotated 90deg -> semi-major axis 40 is vertical, semi-minor axis 20 is horizontal!
-    expect(hitTestOp(ellipseBlur, { x: 50, y: 85 }, 2)).toBe(true);
-    expect(hitTestOp(ellipseBlur, { x: 85, y: 50 }, 2)).toBe(false);
-
-    // Rotating a mosaic op updates rotation in radians
-    const rotDist = getRotateHandleDistance(8);
-    const rotatedMosaic = transformOp(
-      { kind: 'mosaic', x: 20, y: 20, width: 60, height: 40, block_size: 8, shape: 'rect' },
-      'rotate',
-      { x: 50, y: 20 - rotDist },
-      { x: 50 + rotDist, y: 40 },
-    );
-    expect(rotatedMosaic.kind === 'mosaic' && rotatedMosaic.rotation).toBeCloseTo(Math.PI / 2, 2);
-
-    // Crop translation preserves shape & rotation
-    const translatedCircle = translateOpToCrop(circleMosaic, { x: 10, y: 10 });
-    expect(translatedCircle).toEqual({
-      kind: 'mosaic',
-      x: 10,
-      y: 10,
-      width: 60,
-      height: 60,
-      block_size: 8,
-      shape: 'circle',
-    });
-    const translatedEllipse = translateOpToCrop(ellipseBlur, { x: 5, y: 5 });
-    expect(translatedEllipse.kind === 'blur' && translatedEllipse.shape).toBe('ellipse');
-    expect(translatedEllipse.kind === 'blur' && translatedEllipse.rotation).toBeCloseTo(Math.PI / 2, 6);
-
-    // Rendering circle mosaic & ellipse blur modifies interior pixels while leaving exterior bbox corners untouched!
+    // High-contrast checkerboard so mosaic/blur definitely modify masked pixels
     const makeCheckerCtx = () => {
       const ctx = createMockCanvasContext(100, 100);
       for (let y = 0; y < 100; y++) {
@@ -756,24 +697,103 @@ describe('annotation-state', () => {
       return ctx;
     };
 
-    const ctxCircle = makeCheckerCtx();
-    const origCircle = new Uint8ClampedArray(ctxCircle.backing);
-    renderAnnotations(ctxCircle, null, [circleMosaic]);
-    expect(ctxCircle.backing[(50 * 100 + 50) * 4]).not.toBe(origCircle[(50 * 100 + 50) * 4]);
-    expect(ctxCircle.backing[(21 * 100 + 21) * 4]).toBe(origCircle[(21 * 100 + 21) * 4]);
+    // 1. Square brush tip ('rect', brush_size=20 -> half=10) at (50, 50) hits sharp corner (59, 59)
+    const rectTipMosaic: AnnotationOp = {
+      kind: 'mosaic',
+      x: 40,
+      y: 40,
+      width: 20,
+      height: 20,
+      block_size: 8,
+      shape: 'rect',
+      points: [[50, 50]],
+      brush_size: 20,
+    };
+    const ctxRectTip = makeCheckerCtx();
+    const orig = new Uint8ClampedArray(ctxRectTip.backing);
+    renderAnnotations(ctxRectTip, null, [rectTipMosaic]);
+    expect(ctxRectTip.backing[(50 * 100 + 50) * 4]).not.toBe(orig[(50 * 100 + 50) * 4]);
+    expect(ctxRectTip.backing[(59 * 100 + 59) * 4]).not.toBe(orig[(59 * 100 + 59) * 4]);
+    expect(ctxRectTip.backing[(20 * 100 + 20) * 4]).toBe(orig[(20 * 100 + 20) * 4]);
 
-    const ctxEllipse = makeCheckerCtx();
-    const origEllipse = new Uint8ClampedArray(ctxEllipse.backing);
-    renderAnnotations(ctxEllipse, null, [ellipseBlur]);
-    // Inside rotated vertical ellipse (50, 82) -> blurred; outside at (82, 50) -> untouched!
-    expect(ctxEllipse.backing[(82 * 100 + 50) * 4]).not.toBe(origEllipse[(82 * 100 + 50) * 4]);
-    expect(ctxEllipse.backing[(50 * 100 + 82) * 4]).toBe(origEllipse[(50 * 100 + 82) * 4]);
+    // 2. Circular brush tip ('circle', brush_size=20 -> r=10) at (50, 50) hits center (50, 50) but leaves sharp corner (59, 59) UNTOUCHED!
+    const circleTipMosaic: AnnotationOp = {
+      kind: 'mosaic',
+      x: 40,
+      y: 40,
+      width: 20,
+      height: 20,
+      block_size: 8,
+      shape: 'circle',
+      points: [[50, 50]],
+      brush_size: 20,
+    };
+    const ctxCircleTip = makeCheckerCtx();
+    renderAnnotations(ctxCircleTip, null, [circleTipMosaic]);
+    expect(ctxCircleTip.backing[(50 * 100 + 50) * 4]).not.toBe(orig[(50 * 100 + 50) * 4]);
+    expect(ctxCircleTip.backing[(59 * 100 + 59) * 4]).toBe(orig[(59 * 100 + 59) * 4]);
+
+    // 3. Horizontal ellipse brush tip ('ellipse', brush_size=20 -> rx=14.4, ry=7.6) at (50, 50)
+    // extends horizontally to (63, 50) (dx=13 <= 14.4) while leaving vertical (50, 59) (dy=9 > 7.6) UNTOUCHED!
+    const ellipseTipBlur: AnnotationOp = {
+      kind: 'blur',
+      x: 36,
+      y: 42,
+      width: 29,
+      height: 16,
+      radius: 4,
+      shape: 'ellipse',
+      points: [[50, 50]],
+      brush_size: 20,
+    };
+    const ctxEllipseTip = makeCheckerCtx();
+    renderAnnotations(ctxEllipseTip, null, [ellipseTipBlur]);
+    expect(ctxEllipseTip.backing[(50 * 100 + 63) * 4]).not.toBe(orig[(50 * 100 + 63) * 4]);
+    expect(ctxEllipseTip.backing[(59 * 100 + 50) * 4]).toBe(orig[(59 * 100 + 50) * 4]);
+
+    // Crop translation preserves shape, points, and brush_size for all 3 brush tips
+    expect(translateOpToCrop(rectTipMosaic, { x: 10, y: 10 })).toEqual({
+      kind: 'mosaic',
+      x: 30,
+      y: 30,
+      width: 20,
+      height: 20,
+      block_size: 8,
+      shape: 'rect',
+      points: [[40, 40]],
+      brush_size: 20,
+    });
+    expect(translateOpToCrop(ellipseTipBlur, { x: 5, y: 5 })).toEqual({
+      kind: 'blur',
+      x: 31,
+      y: 37,
+      width: 29,
+      height: 16,
+      radius: 4,
+      shape: 'ellipse',
+      points: [[45, 45]],
+      brush_size: 20,
+    });
+
+    // Undo/redo works cleanly for brush-tip mosaic & blur
+    const state = new AnnotationState();
+    state.push(rectTipMosaic);
+    state.push(ellipseTipBlur);
+    expect(state.count()).toBe(2);
+    state.undo();
+    expect(state.count()).toBe(1);
+    state.redo();
+    expect(state.count()).toBe(2);
+
+    // Legacy geometric circle/ellipse (points empty) remain supported for backward compatibility
+    expect(normalizeSquareRect(100, 100, 150, 120)).toEqual({ x: 100, y: 100, width: 50, height: 50 });
+    expect(getMaskShape({ kind: 'mosaic', x: 20, y: 20, width: 60, height: 60, block_size: 8, shape: 'circle' })).toBe('circle');
   });
 
   it('per-tool independent settings in tool-settings.ts isolate each tool cleanly and clamp invalid values', () => {
     expect(APPLE_PALETTE.length).toBe(8);
     expect(STROKE_PRESETS).toEqual([2, 4, 8]);
-    expect(MASK_BRUSH_PRESETS).toEqual([14, 26, 44]);
+    expect(MASK_BRUSH_PRESETS).toEqual([16, 28, 46]);
     expect(FONT_SIZE_PRESETS).toEqual([14, 18, 24, 32, 48, 64]);
 
     const a = createDefaultToolSettings();
@@ -781,26 +801,27 @@ describe('annotation-state', () => {
     a.rect.color = '#007aff';
     a.rect.filled = true;
     a.arrow.strokeWidth = 8;
-    a.mosaic.shape = 'circle';
+    a.mosaic.shape = 'rect';
     a.blur.shape = 'ellipse';
 
     // Changing one tool's settings never leaks into other tools or independent copies
     expect(a.arrow.color).toBe('#ff3b30');
     expect(a.brush.color).toBe('#ff3b30');
     expect(a.text.color).toBe('#ff3b30');
-    expect(a.mosaic.shape).toBe('circle');
+    expect(a.mosaic.shape).toBe('rect');
     expect(a.blur.shape).toBe('ellipse');
     expect(b.rect.color).toBe('#ff3b30');
     expect(b.rect.filled).toBe(false);
+    expect(b.mosaic.shape).toBe('circle');
 
     const normalized = normalizeToolSettings({
       rect: { color: 'bad', strokeWidth: 99, filled: true },
-      mosaic: { shape: 'triangle' as unknown as 'rect', brushSize: 2, blockSize: 200 },
-      blur: { shape: 'ellipse', brushSize: 44, radius: 0 },
+      mosaic: { shape: 'brush' as unknown as 'circle', brushSize: 2, blockSize: 200 },
+      blur: { shape: 'ellipse', brushSize: 46, radius: 0 },
     });
     expect(normalized.rect).toEqual({ color: '#ff3b30', strokeWidth: 24, filled: true });
-    expect(normalized.mosaic).toEqual({ shape: 'rect', brushSize: 8, blockSize: 32 });
-    expect(normalized.blur).toEqual({ shape: 'ellipse', brushSize: 44, radius: 2 });
+    expect(normalized.mosaic).toEqual({ shape: 'circle', brushSize: 8, blockSize: 32 });
+    expect(normalized.blur).toEqual({ shape: 'ellipse', brushSize: 46, radius: 2 });
   });
 
   it('hitTestRectHandle and resizeRectByHandle support 8-handle selection resizing and border dragging', () => {

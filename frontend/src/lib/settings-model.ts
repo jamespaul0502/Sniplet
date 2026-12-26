@@ -2,16 +2,14 @@ import type { AppSettings, ExportFormat, HotkeyActionKey, ThemeMode } from '../t
 
 export const HOTKEY_ACTION_ORDER: readonly HotkeyActionKey[] = [
   'capture_region',
-  'capture_fullscreen',
-  'capture_scroll',
   'open_history',
 ];
 
 export const HOTKEY_ACTION_LABELS: Record<HotkeyActionKey, string> = {
-  capture_region: '区域 / 窗口截图',
+  capture_region: '截图',
   capture_fullscreen: '全屏截图',
   capture_scroll: '滚动长截图',
-  open_history: '打开主窗口 / 历史记录',
+  open_history: '打开截图历史板',
 };
 
 export const THEME_MODES: readonly ThemeMode[] = ['system', 'light', 'dark'];
@@ -28,8 +26,8 @@ export function createDefaultSettings(): AppSettings {
     theme: 'system',
     shortcuts: {
       capture_region: 'F1',
-      capture_fullscreen: 'Ctrl+Alt+F',
-      capture_scroll: 'Ctrl+Alt+S',
+      capture_fullscreen: '',
+      capture_scroll: '',
       open_history: 'F2',
     },
     default_save_dir: '',

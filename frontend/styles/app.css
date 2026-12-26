@@ -1954,10 +1954,28 @@ select {
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: 6px;
+  padding: 9px 11px;
   width: 100%;
   min-height: 100vh;
+}
+
+.scroll-hud-compact .scroll-hud-header {
+  padding-bottom: 6px;
+}
+
+.scroll-hud-compact .scroll-preview-box {
+  flex: 1 1 42px;
+  min-height: 36px;
+  max-height: 76px;
+}
+
+.scroll-hint-text {
+  font-size: 11px;
+  color: var(--color-ink-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .scroll-hud-row {

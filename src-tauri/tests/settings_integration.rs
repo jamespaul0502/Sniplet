@@ -227,14 +227,21 @@ fn parse_hotkey_str_and_validate_shortcuts_cover_valid_invalid_and_conflicts() {
     };
     assert!(validate_shortcuts(&all_empty).is_ok());
 
-    // Duplicate non-empty bindings (exact and normalized-equivalent) must be rejected.
+    // Duplicate non-empty active bindings (capture_region vs open_history) must be rejected.
     let mut dup_exact = ShortcutsConfig::default();
-    dup_exact.capture_fullscreen = "F1".into();
+    dup_exact.open_history = "F1".into();
     assert!(validate_shortcuts(&dup_exact).is_err());
 
     let mut dup_norm = ShortcutsConfig::default();
+    dup_norm.capture_region = "Ctrl+Alt+F".into();
     dup_norm.open_history = "alt+control+f".into();
     assert!(validate_shortcuts(&dup_norm).is_err());
+
+    // Legacy hidden fullscreen/scroll fields must not cause false conflicts with active hotkeys.
+    let mut legacy_overlap = ShortcutsConfig::default();
+    legacy_overlap.capture_fullscreen = "F1".into();
+    legacy_overlap.capture_scroll = "F2".into();
+    assert!(validate_shortcuts(&legacy_overlap).is_ok());
 }
 
 #[test]
@@ -284,8 +291,8 @@ fn hotkey_manager_live_update_hotkeys_and_shutdown() {
         Some(&(String::new(), false))
     );
     assert_eq!(
-        status_map.get(&HotkeyAction::CaptureScroll).map(|v| v.0.as_str()),
-        Some("Ctrl+Shift+Alt+F20")
+        status_map.get(&HotkeyAction::CaptureScroll),
+        Some(&(String::new(), false))
     );
     assert_eq!(
         status_map.get(&HotkeyAction::OpenHistory).map(|v| v.0.as_str()),

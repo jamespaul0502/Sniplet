@@ -53,10 +53,8 @@ import {
   listenEvent,
   listHistory,
   openHistoryPreviewWindow,
-  openScrollCaptureMode,
   pinHistoryItem,
   saveHistoryItem,
-  triggerFullscreenCapture,
   triggerRegionCapture,
   updateSettings,
 } from '../lib/tauri-bridge';
@@ -393,22 +391,6 @@ async function handleRegionCapture() {
   }
 }
 
-async function handleFullscreenCapture() {
-  try {
-    await triggerFullscreenCapture();
-  } catch (err) {
-    showToast(`全屏截图失败: ${formatError(err)}`);
-  }
-}
-
-async function handleScrollCapture() {
-  try {
-    await openScrollCaptureMode();
-  } catch (err) {
-    showToast(`启动滚动截图失败: ${formatError(err)}`);
-  }
-}
-
 async function handleExit() {
   try {
     await exitApp();
@@ -562,31 +544,11 @@ onBeforeUnmount(() => {
               id="btn-capture-region"
               class="btn btn-primary btn-pill"
               type="button"
-              :title="`区域或窗口截图 (${shortcutDisplayText})`"
+              :title="`截图 (${shortcutDisplayText})`"
               @click="handleRegionCapture"
             >
               <AppleIcon name="crop" :size="15" />
-              <span>区域截图</span>
-            </button>
-            <button
-              id="btn-capture-fullscreen"
-              class="btn"
-              type="button"
-              title="截取当前屏幕"
-              @click="handleFullscreenCapture"
-            >
-              <AppleIcon name="fullscreen" :size="15" />
-              <span>全屏</span>
-            </button>
-            <button
-              id="btn-capture-scroll"
-              class="btn"
-              type="button"
-              title="滚动长截图"
-              @click="handleScrollCapture"
-            >
-              <AppleIcon name="scroll" :size="15" />
-              <span>滚动</span>
+              <span>截图</span>
             </button>
 
             <span class="topbar-divider" aria-hidden="true" />
@@ -801,7 +763,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="empty-state-title">暂无截图记录</div>
         <div class="brand-sub">
-          按 {{ shortcutDisplayText }} 或点击上方「区域截图」开始，完成复制、保存或贴图后将自动收录于此。
+          按 {{ shortcutDisplayText }} 或点击上方「截图」开始，完成复制、保存或贴图后将自动收录于此。
         </div>
       </div>
     </main>

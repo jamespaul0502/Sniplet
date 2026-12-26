@@ -1,4 +1,4 @@
-import type { MaskShape } from '../types/sniplet';
+import type { BrushTipShape } from '../types/sniplet';
 
 export const TOOL_SETTINGS_STORAGE_KEY = 'sniplet_tool_settings_v1';
 
@@ -19,7 +19,7 @@ export const APPLE_PALETTE: readonly PaletteColor[] = Object.freeze([
 ]);
 
 export const STROKE_PRESETS = Object.freeze([2, 4, 8] as const);
-export const MASK_BRUSH_PRESETS = Object.freeze([14, 26, 44] as const);
+export const MASK_BRUSH_PRESETS = Object.freeze([16, 28, 46] as const);
 export const FONT_SIZE_PRESETS = Object.freeze([14, 18, 24, 32, 48, 64] as const);
 
 export interface RectToolSettings {
@@ -44,13 +44,13 @@ export interface TextToolSettings {
 }
 
 export interface MosaicToolSettings {
-  shape: MaskShape;
+  shape: BrushTipShape;
   brushSize: number;
   blockSize: number;
 }
 
 export interface BlurToolSettings {
-  shape: MaskShape;
+  shape: BrushTipShape;
   brushSize: number;
   radius: number;
 }
@@ -63,8 +63,6 @@ export interface PerToolSettings {
   mosaic: MosaicToolSettings;
   blur: BlurToolSettings;
 }
-
-const VALID_SHAPES = new Set<MaskShape>(['rect', 'circle', 'ellipse', 'brush']);
 
 function clampInt(val: unknown, fallback: number, min: number, max: number): number {
   const n = typeof val === 'number' ? val : Number(val);
@@ -79,9 +77,12 @@ function normalizeColor(val: unknown, fallback: string): string {
   return fallback;
 }
 
-function normalizeShape(val: unknown, fallback: MaskShape): MaskShape {
-  if (typeof val === 'string' && VALID_SHAPES.has(val as MaskShape)) {
-    return val as MaskShape;
+export function normalizeBrushTipShape(val: unknown, fallback: BrushTipShape): BrushTipShape {
+  if (val === 'rect' || val === 'circle' || val === 'ellipse') {
+    return val;
+  }
+  if (val === 'brush') {
+    return 'circle';
   }
   return fallback;
 }
@@ -92,8 +93,8 @@ export function createDefaultToolSettings(): PerToolSettings {
     arrow: { color: '#ff3b30', strokeWidth: 4 },
     brush: { color: '#ff3b30', strokeWidth: 4 },
     text: { color: '#ff3b30', fontSize: 24 },
-    mosaic: { shape: 'rect', brushSize: 26, blockSize: 12 },
-    blur: { shape: 'rect', brushSize: 26, radius: 8 },
+    mosaic: { shape: 'circle', brushSize: 28, blockSize: 12 },
+    blur: { shape: 'circle', brushSize: 28, radius: 8 },
   };
 }
 
@@ -119,12 +120,12 @@ export function normalizeToolSettings(raw?: Partial<PerToolSettings> | null): Pe
       fontSize: clampInt(raw.text?.fontSize, d.text.fontSize, 10, 120),
     },
     mosaic: {
-      shape: normalizeShape(raw.mosaic?.shape, d.mosaic.shape),
+      shape: normalizeBrushTipShape(raw.mosaic?.shape, d.mosaic.shape),
       brushSize: clampInt(raw.mosaic?.brushSize, d.mosaic.brushSize, 8, 96),
       blockSize: clampInt(raw.mosaic?.blockSize, d.mosaic.blockSize, 4, 32),
     },
     blur: {
-      shape: normalizeShape(raw.blur?.shape, d.blur.shape),
+      shape: normalizeBrushTipShape(raw.blur?.shape, d.blur.shape),
       brushSize: clampInt(raw.blur?.brushSize, d.blur.brushSize, 8, 96),
       radius: clampInt(raw.blur?.radius, d.blur.radius, 2, 24),
     },

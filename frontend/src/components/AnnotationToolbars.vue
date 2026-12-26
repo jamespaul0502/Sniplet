@@ -8,7 +8,7 @@ import {
   STROKE_PRESETS,
   type PerToolSettings,
 } from '../lib/tool-settings';
-import type { ExportFormat, IconName, MaskShape, ToolKind } from '../types/sniplet';
+import type { BrushTipShape, ExportFormat, IconName, ToolKind } from '../types/sniplet';
 
 const props = withDefaults(
   defineProps<{
@@ -22,6 +22,7 @@ const props = withDefaults(
     hasSelection?: boolean;
     busy?: boolean;
     exportDisabled?: boolean;
+    showScrollAction?: boolean;
     closeLabel?: string;
     showCloseText?: boolean;
     withOverlayIds?: boolean;
@@ -31,6 +32,7 @@ const props = withDefaults(
     hasSelection: false,
     busy: false,
     exportDisabled: false,
+    showScrollAction: false,
     closeLabel: '取消',
     showCloseText: false,
     withOverlayIds: false,
@@ -49,6 +51,7 @@ const emit = defineEmits<{
   (e: 'undo'): void;
   (e: 'redo'): void;
   (e: 'delete-selected'): void;
+  (e: 'scroll-capture'): void;
   (e: 'pin'): void;
   (e: 'save'): void;
   (e: 'copy'): void;
@@ -64,11 +67,10 @@ const TOOLS: Array<{ kind: ToolKind; icon: IconName; label: string }> = [
   { kind: 'blur', icon: 'blur', label: '模糊' },
 ];
 
-const MASK_SHAPES: Array<{ shape: MaskShape; icon: IconName; label: string }> = [
-  { shape: 'rect', icon: 'rect', label: '矩形' },
-  { shape: 'circle', icon: 'circle', label: '圆形' },
-  { shape: 'ellipse', icon: 'ellipse', label: '椭圆' },
-  { shape: 'brush', icon: 'brush', label: '画笔' },
+const BRUSH_TIP_SHAPES: Array<{ shape: BrushTipShape; icon: IconName; label: string }> = [
+  { shape: 'rect', icon: 'rect', label: '方形笔头' },
+  { shape: 'circle', icon: 'circle', label: '圆形笔头' },
+  { shape: 'ellipse', icon: 'ellipse', label: '椭圆笔头' },
 ];
 
 const DOT_CLASSES = ['dot-sm', 'dot-md', 'dot-lg'] as const;
@@ -262,6 +264,19 @@ function isLightColor(hex: string): boolean {
 
       <div class="toolbar-group">
         <button
+          v-if="showScrollAction"
+          id="btn-toolbar-scroll"
+          class="btn btn-sm"
+          type="button"
+          title="滚动长截图"
+          aria-label="滚动长截图"
+          :disabled="busy || exportDisabled"
+          @click="emit('scroll-capture')"
+        >
+          <AppleIcon name="scroll" :size="14" />
+          <span>长截图</span>
+        </button>
+        <button
           :id="withOverlayIds ? 'btn-pin' : undefined"
           class="btn btn-sm"
           type="button"
@@ -413,11 +428,11 @@ function isLightColor(hex: string): boolean {
         </div>
       </template>
 
-      <!-- Mosaic: 4 shape icon buttons + (brush size dots when brush) + intensity slider -->
+      <!-- Mosaic: 3 brush-tip shapes + 3-dot brush sizes + block intensity slider -->
       <template v-else-if="activeTool === 'mosaic'">
-        <div class="shape-group" role="group" aria-label="马赛克形状">
+        <div class="shape-group" role="group" aria-label="马赛克笔头形状">
           <button
-            v-for="s in MASK_SHAPES"
+            v-for="s in BRUSH_TIP_SHAPES"
             :key="s.shape"
             class="shape-btn"
             :class="{ active: toolSettings.mosaic.shape === s.shape }"
@@ -433,30 +448,29 @@ function isLightColor(hex: string): boolean {
           </button>
         </div>
 
-        <template v-if="toolSettings.mosaic.shape === 'brush'">
-          <span class="toolbar-sep" />
-          <div class="size-dot-group" role="group" aria-label="画笔大小">
-            <button
-              v-for="(bs, idx) in MASK_BRUSH_PRESETS"
-              :key="bs"
-              class="size-dot-btn"
-              :class="{ active: toolSettings.mosaic.brushSize === bs }"
-              :data-brush-size="bs"
-              type="button"
-              :disabled="busy"
-              :title="`画笔大小 ${bs}px`"
-              :aria-label="`画笔大小 ${bs}px`"
-              @click="emit('update-mosaic', { brushSize: bs })"
-            >
-              <span class="size-dot" :class="DOT_CLASSES[idx]" />
-            </button>
-          </div>
-        </template>
+        <span class="toolbar-sep" />
+
+        <div class="size-dot-group" role="group" aria-label="笔头大小">
+          <button
+            v-for="(bs, idx) in MASK_BRUSH_PRESETS"
+            :key="bs"
+            class="size-dot-btn"
+            :class="{ active: toolSettings.mosaic.brushSize === bs }"
+            :data-brush-size="bs"
+            type="button"
+            :disabled="busy"
+            :title="`笔头大小 ${bs}px`"
+            :aria-label="`笔头大小 ${bs}px`"
+            @click="emit('update-mosaic', { brushSize: bs })"
+          >
+            <span class="size-dot" :class="DOT_CLASSES[idx]" />
+          </button>
+        </div>
 
         <span class="toolbar-sep" />
 
-        <label class="intensity-control" title="马赛克块大小">
-          <span class="intensity-label">强度</span>
+        <label class="intensity-control" title="马赛克颗粒大小">
+          <span class="intensity-label">颗粒</span>
           <input
             class="intensity-slider"
             type="range"
@@ -465,18 +479,18 @@ function isLightColor(hex: string): boolean {
             step="1"
             :value="toolSettings.mosaic.blockSize"
             :disabled="busy"
-            aria-label="马赛克强度"
+            aria-label="马赛克颗粒"
             @input="onMosaicBlockInput"
           />
           <span class="intensity-value">{{ toolSettings.mosaic.blockSize }}px</span>
         </label>
       </template>
 
-      <!-- Blur: 4 shape icon buttons + (brush size dots when brush) + intensity slider -->
+      <!-- Blur: 3 brush-tip shapes + 3-dot brush sizes + blur radius slider -->
       <template v-else-if="activeTool === 'blur'">
-        <div class="shape-group" role="group" aria-label="模糊形状">
+        <div class="shape-group" role="group" aria-label="模糊笔头形状">
           <button
-            v-for="s in MASK_SHAPES"
+            v-for="s in BRUSH_TIP_SHAPES"
             :key="s.shape"
             class="shape-btn"
             :class="{ active: toolSettings.blur.shape === s.shape }"
@@ -492,30 +506,29 @@ function isLightColor(hex: string): boolean {
           </button>
         </div>
 
-        <template v-if="toolSettings.blur.shape === 'brush'">
-          <span class="toolbar-sep" />
-          <div class="size-dot-group" role="group" aria-label="画笔大小">
-            <button
-              v-for="(bs, idx) in MASK_BRUSH_PRESETS"
-              :key="bs"
-              class="size-dot-btn"
-              :class="{ active: toolSettings.blur.brushSize === bs }"
-              :data-brush-size="bs"
-              type="button"
-              :disabled="busy"
-              :title="`画笔大小 ${bs}px`"
-              :aria-label="`画笔大小 ${bs}px`"
-              @click="emit('update-blur', { brushSize: bs })"
-            >
-              <span class="size-dot" :class="DOT_CLASSES[idx]" />
-            </button>
-          </div>
-        </template>
+        <span class="toolbar-sep" />
+
+        <div class="size-dot-group" role="group" aria-label="笔头大小">
+          <button
+            v-for="(bs, idx) in MASK_BRUSH_PRESETS"
+            :key="bs"
+            class="size-dot-btn"
+            :class="{ active: toolSettings.blur.brushSize === bs }"
+            :data-brush-size="bs"
+            type="button"
+            :disabled="busy"
+            :title="`笔头大小 ${bs}px`"
+            :aria-label="`笔头大小 ${bs}px`"
+            @click="emit('update-blur', { brushSize: bs })"
+          >
+            <span class="size-dot" :class="DOT_CLASSES[idx]" />
+          </button>
+        </div>
 
         <span class="toolbar-sep" />
 
-        <label class="intensity-control" title="模糊半径">
-          <span class="intensity-label">强度</span>
+        <label class="intensity-control" title="模糊强度">
+          <span class="intensity-label">模糊度</span>
           <input
             class="intensity-slider"
             type="range"
@@ -524,7 +537,7 @@ function isLightColor(hex: string): boolean {
             step="1"
             :value="toolSettings.blur.radius"
             :disabled="busy"
-            aria-label="模糊强度"
+            aria-label="模糊度"
             @input="onBlurRadiusInput"
           />
           <span class="intensity-value">{{ toolSettings.blur.radius }}</span>
