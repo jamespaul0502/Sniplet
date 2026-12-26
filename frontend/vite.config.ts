@@ -15,7 +15,6 @@ export default defineConfig({
         pin: resolve(__dirname, 'pin.html'),
         scroll: resolve(__dirname, 'scroll.html'),
         preview: resolve(__dirname, 'preview.html'),
-        editor: resolve(__dirname, 'editor.html'),
       },
     },
   },

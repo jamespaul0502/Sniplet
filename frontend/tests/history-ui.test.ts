@@ -16,6 +16,8 @@ import {
   LIGHTBOX_MAX_ZOOM,
   LIGHTBOX_MIN_ZOOM,
   clampLightboxZoom,
+  normalizePreviewMode,
+  parsePreviewQuery,
   parseQueryId,
   resolveAdjacentPreviewId,
   resolvePreviewIdAfterDelete,
@@ -92,7 +94,7 @@ describe('history-model', () => {
   });
 });
 
-describe('standalone preview window, theme & titlebar helpers', () => {
+describe('unified preview & annotate window, theme & titlebar helpers', () => {
   it('clampLightboxZoom and stepLightboxZoom clamp within valid zoom bounds', () => {
     expect(clampLightboxZoom(1)).toBe(1);
     expect(clampLightboxZoom(0.01)).toBe(LIGHTBOX_MIN_ZOOM);
@@ -125,11 +127,33 @@ describe('standalone preview window, theme & titlebar helpers', () => {
     expect(resolvePreviewIdAfterDelete(list, 'missing')).toBeNull();
   });
 
-  it('parseQueryId extracts trimmed entry id from URL query string', () => {
+  it('parseQueryId, normalizePreviewMode, and parsePreviewQuery parse URL params safely', () => {
     expect(parseQueryId('?id=abc-123')).toBe('abc-123');
     expect(parseQueryId('?foo=1&id=%20hist-42%20')).toBe('hist-42');
     expect(parseQueryId('?id=')).toBeNull();
     expect(parseQueryId('')).toBeNull();
+
+    expect(normalizePreviewMode('annotate')).toBe('annotate');
+    expect(normalizePreviewMode('preview')).toBe('preview');
+    expect(normalizePreviewMode('unknown')).toBe('preview');
+    expect(normalizePreviewMode(undefined)).toBe('preview');
+
+    expect(parsePreviewQuery('?id=hist-1&mode=annotate')).toEqual({
+      id: 'hist-1',
+      mode: 'annotate',
+    });
+    expect(parsePreviewQuery('?id=hist-2&mode=ANNOTATE')).toEqual({
+      id: 'hist-2',
+      mode: 'annotate',
+    });
+    expect(parsePreviewQuery('?id=hist-3')).toEqual({
+      id: 'hist-3',
+      mode: 'preview',
+    });
+    expect(parsePreviewQuery('')).toEqual({
+      id: null,
+      mode: 'preview',
+    });
   });
 
   it('isInteractiveTitlebarTarget distinguishes interactive elements from drag regions', () => {

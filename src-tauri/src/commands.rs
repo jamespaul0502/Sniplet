@@ -1955,30 +1955,28 @@ fn validate_history_entry_dimensions(
     Ok((img.width, img.height))
 }
 
-struct IndependentWindowSpec<'a> {
-    label: &'a str,
-    title: &'a str,
-    url: String,
-    reload_event: &'a str,
-    chrome_logical_w: f64,
-    chrome_logical_h: f64,
-    min_logical_w: f64,
-    min_logical_h: f64,
-    min_inner_w: f64,
-    min_inner_h: f64,
-    max_work_ratio: f64,
+fn normalize_history_preview_mode(mode: Option<&str>) -> &'static str {
+    match mode {
+        Some("annotate") => "annotate",
+        _ => "preview",
+    }
 }
 
-fn open_or_focus_history_window(
+fn open_or_focus_unified_history_window(
     app: &AppHandle,
     state: &AppState,
     id: &str,
-    spec: IndependentWindowSpec<'_>,
+    mode: Option<&str>,
 ) -> Result<(), SnipletError> {
     capture::ensure_per_monitor_v2_dpi();
     let (img_w, img_h) = validate_history_entry_dimensions(state, id)?;
+    let resolved_mode = normalize_history_preview_mode(mode);
 
-    if let Some(window) = app.get_webview_window(spec.label) {
+    const LABEL: &str = "history-preview";
+    const MIN_INNER_W: f64 = 680.0;
+    const MIN_INNER_H: f64 = 500.0;
+
+    if let Some(window) = app.get_webview_window(LABEL) {
         apply_win11_rounded_corners(&window);
         let _ = window.unminimize();
         let _ = window.show();
@@ -1989,9 +1987,9 @@ fn open_or_focus_history_window(
         }
         let _ = window.set_focus();
         app.emit_to(
-            spec.label,
-            spec.reload_event,
-            serde_json::json!({ "id": id }),
+            LABEL,
+            "sniplet://history-preview-load",
+            serde_json::json!({ "id": id, "mode": resolved_mode }),
         )?;
         return Ok(());
     }
@@ -2004,26 +2002,19 @@ fn open_or_focus_history_window(
     };
     let scale = monitor.scale_factor.clamp(0.75, 4.0);
     let bounds = compute_independent_window_bounds(
-        img_w,
-        img_h,
-        spec.chrome_logical_w,
-        spec.chrome_logical_h,
-        spec.min_logical_w,
-        spec.min_logical_h,
-        spec.max_work_ratio,
-        work,
-        scale,
+        img_w, img_h, 56.0, 120.0, 720.0, 520.0, 0.85, work, scale,
     );
 
-    let logical_w = (bounds.width as f64 / scale).max(spec.min_inner_w);
-    let logical_h = (bounds.height as f64 / scale).max(spec.min_inner_h);
+    let logical_w = (bounds.width as f64 / scale).max(MIN_INNER_W);
+    let logical_h = (bounds.height as f64 / scale).max(MIN_INNER_H);
+    let url = format!("preview.html?id={id}&mode={resolved_mode}");
 
-    let window = WebviewWindowBuilder::new(app, spec.label, WebviewUrl::App(spec.url.into()))
-        .title(spec.title)
+    let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(url.into()))
+        .title("Sniplet 预览与标注")
         .decorations(false)
         .resizable(true)
         .inner_size(logical_w, logical_h)
-        .min_inner_size(spec.min_inner_w, spec.min_inner_h)
+        .min_inner_size(MIN_INNER_W, MIN_INNER_H)
         .center()
         .visible(true)
         .build()?;
@@ -2050,27 +2041,11 @@ pub async fn open_history_preview_window(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
+    mode: Option<String>,
 ) -> Result<(), SnipletError> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        open_or_focus_history_window(
-            &app,
-            &state,
-            &id,
-            IndependentWindowSpec {
-                label: "history-preview",
-                title: "Sniplet 预览",
-                url: format!("preview.html?id={id}"),
-                reload_event: "sniplet://history-preview-load",
-                chrome_logical_w: 48.0,
-                chrome_logical_h: 100.0,
-                min_logical_w: 640.0,
-                min_logical_h: 480.0,
-                min_inner_w: 560.0,
-                min_inner_h: 420.0,
-                max_work_ratio: 0.82,
-            },
-        )
+        open_or_focus_unified_history_window(&app, &state, &id, mode.as_deref())
     })
     .await?
 }
@@ -2081,28 +2056,7 @@ pub async fn open_history_editor_window(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), SnipletError> {
-    let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        open_or_focus_history_window(
-            &app,
-            &state,
-            &id,
-            IndependentWindowSpec {
-                label: "history-editor",
-                title: "Sniplet 标注编辑",
-                url: format!("editor.html?id={id}"),
-                reload_event: "sniplet://history-editor-load",
-                chrome_logical_w: 64.0,
-                chrome_logical_h: 140.0,
-                min_logical_w: 720.0,
-                min_logical_h: 520.0,
-                min_inner_w: 720.0,
-                min_inner_h: 520.0,
-                max_work_ratio: 0.86,
-            },
-        )
-    })
-    .await?
+    open_history_preview_window(app, state, id, Some("annotate".to_string())).await
 }
 
 #[tauri::command]
@@ -2568,5 +2522,13 @@ mod tests {
         let filtered = filter_windows_for_bounds(wins, secondary.rect);
         let hwnds: Vec<isize> = filtered.iter().map(|w| w.hwnd).collect();
         assert_eq!(hwnds, vec![2, 3]);
+    }
+
+    #[test]
+    fn normalize_history_preview_mode_defaults_to_preview() {
+        assert_eq!(normalize_history_preview_mode(Some("annotate")), "annotate");
+        assert_eq!(normalize_history_preview_mode(Some("preview")), "preview");
+        assert_eq!(normalize_history_preview_mode(Some("other")), "preview");
+        assert_eq!(normalize_history_preview_mode(None), "preview");
     }
 }

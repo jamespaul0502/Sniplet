@@ -173,6 +173,11 @@ if (-not (Test-Path $OutDir)) {
 
 $outputInstallerPath = Join-Path $OutDir $installerFile.Name
 Copy-Item -LiteralPath $installerFile.FullName -Destination $outputInstallerPath -Force
+try {
+    Start-Process ie4uinit.exe -ArgumentList '-show' -NoNewWindow -Wait -ErrorAction SilentlyContinue
+} catch {
+    # Ignore Explorer icon-cache refresh failures on headless/restricted shells
+}
 
 $installerHash = (Get-FileHash -LiteralPath $outputInstallerPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $installerSizeMb = [Math]::Round((Get-Item -LiteralPath $outputInstallerPath).Length / 1MB, 2)

@@ -1,9 +1,31 @@
 <script lang="ts">
 import type { HistoryEntry } from '../types/sniplet';
 
+export type PreviewMode = 'preview' | 'annotate';
+
 export const LIGHTBOX_MIN_ZOOM = 0.1;
 export const LIGHTBOX_MAX_ZOOM = 8;
 export const LIGHTBOX_ZOOM_STEP = 1.25;
+
+export function normalizePreviewMode(raw: unknown): PreviewMode {
+  return raw === 'annotate' ? 'annotate' : 'preview';
+}
+
+export function parseQueryId(search: string): string | null {
+  const params = new URLSearchParams(search);
+  const raw = params.get('id')?.trim() || '';
+  return raw ? raw : null;
+}
+
+export function parsePreviewQuery(search: string): { id: string | null; mode: PreviewMode } {
+  const params = new URLSearchParams(search);
+  const rawId = params.get('id')?.trim() || '';
+  const rawMode = params.get('mode')?.trim().toLowerCase() || '';
+  return {
+    id: rawId ? rawId : null,
+    mode: normalizePreviewMode(rawMode),
+  };
+}
 
 export function clampLightboxZoom(scale: number): number {
   if (!Number.isFinite(scale) || scale <= 0) return 1;
@@ -45,33 +67,35 @@ export function resolvePreviewIdAfterDelete(
   }
   return entries[idx - 1].id;
 }
-
-export function parseQueryId(search: string): string | null {
-  const params = new URLSearchParams(search);
-  const raw = params.get('id')?.trim() || '';
-  return raw ? raw : null;
-}
 </script>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import AnnotationCanvas from '../components/AnnotationCanvas.vue';
 import AppleIcon from '../components/AppleIcon.vue';
 import { formatSourceLabel, formatTimestamp } from '../lib/history-model';
 import {
   copyHistoryItem,
   deleteHistoryItem,
+  exportHistoryAnnotated,
   getCurrentWindowHandle,
   getHistoryImageDataUrl,
+  getSettings,
   listenEvent,
   listHistory,
-  openHistoryEditorWindow,
   pinHistoryItem,
   saveHistoryItem,
 } from '../lib/tauri-bridge';
-import type { TauriErrorLike } from '../types/sniplet';
+import type {
+  AppSettings,
+  BackendAnnotationOp,
+  ExportFormat,
+  TauriErrorLike,
+} from '../types/sniplet';
 
 const MAX_FULL_IMAGE_CACHE = 8;
 
+const mode = ref<PreviewMode>('preview');
 const entries = ref<HistoryEntry[]>([]);
 const currentId = ref<string | null>(null);
 const imageMap = reactive<Record<string, string>>({});
@@ -80,6 +104,13 @@ const imageOrder: string[] = [];
 const loading = ref(false);
 const errorText = ref('');
 const isWindowMaximized = ref(false);
+
+// Annotate mode state
+const defaultExportFormat = ref<ExportFormat>('png');
+const annotatorBusy = ref(false);
+const canvasKey = ref(0);
+const fallbackWidth = ref(0);
+const fallbackHeight = ref(0);
 
 // Zoom & Pan state
 const zoomMode = ref<'fit' | 'custom'>('fit');
@@ -100,6 +131,7 @@ let panOriginY = 0;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let unlistenLoad: (() => void) | null = null;
 let unlistenHistoryUpdated: (() => void) | null = null;
+let unlistenSettingsUpdated: (() => void) | null = null;
 
 const currentEntry = computed<HistoryEntry | null>(() => {
   if (!currentId.value) return null;
@@ -120,6 +152,9 @@ const imageSrc = computed(() => {
   if (!currentId.value) return '';
   return imageMap[currentId.value] || '';
 });
+
+const displayWidth = computed(() => currentEntry.value?.width || fallbackWidth.value || 800);
+const displayHeight = computed(() => currentEntry.value?.height || fallbackHeight.value || 600);
 
 const zoomLabel = computed(() => {
   if (zoomMode.value === 'fit') return '适应';
@@ -154,7 +189,27 @@ function showToast(msg: string) {
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     toastVisible.value = false;
-  }, 2200);
+  }, 2400);
+}
+
+function applyExportFormat(settings: AppSettings | null | undefined) {
+  if (!settings) return;
+  if (
+    settings.default_export_format === 'png' ||
+    settings.default_export_format === 'jpeg' ||
+    settings.default_export_format === 'bmp'
+  ) {
+    defaultExportFormat.value = settings.default_export_format;
+  }
+}
+
+async function probeImageDimensions(dataUrl: string): Promise<{ width: number; height: number }> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
+    img.onerror = () => resolve({ width: 0, height: 0 });
+    img.src = dataUrl;
+  });
 }
 
 function cacheImage(id: string, url: string) {
@@ -218,6 +273,22 @@ function toggleFitOrActual() {
   }
 }
 
+function switchMode(next: PreviewMode) {
+  if (annotatorBusy.value || mode.value === next) return;
+  mode.value = next;
+  if (next === 'annotate') {
+    canvasKey.value += 1;
+  } else {
+    resetTransform();
+  }
+}
+
+function exitAnnotateMode() {
+  if (annotatorBusy.value) return;
+  mode.value = 'preview';
+  resetTransform();
+}
+
 async function refreshEntriesList() {
   try {
     const list = await listHistory();
@@ -234,6 +305,9 @@ async function loadImageById(id: string) {
 
   if (imageMap[id]) {
     loading.value = false;
+    if (mode.value === 'annotate') {
+      canvasKey.value += 1;
+    }
     return;
   }
 
@@ -241,8 +315,17 @@ async function loadImageById(id: string) {
   loading.value = true;
   try {
     const url = await getHistoryImageDataUrl(id);
-    if (gen === loadGen && currentId.value === id) {
-      cacheImage(id, url);
+    if (gen !== loadGen || currentId.value !== id) return;
+    cacheImage(id, url);
+    if (!currentEntry.value) {
+      const dims = await probeImageDimensions(url);
+      if (gen === loadGen && currentId.value === id) {
+        fallbackWidth.value = dims.width;
+        fallbackHeight.value = dims.height;
+      }
+    }
+    if (mode.value === 'annotate') {
+      canvasKey.value += 1;
     }
   } catch (err) {
     if (gen === loadGen && currentId.value === id) {
@@ -304,6 +387,7 @@ async function handleToggleMaximize() {
 }
 
 async function handleCloseWindow() {
+  if (annotatorBusy.value) return;
   const win = getCurrentWindowHandle();
   if (win?.close) {
     try {
@@ -333,7 +417,7 @@ async function onTitlebarPointerDown(e: PointerEvent) {
   }
 }
 
-// Quick Actions
+// Preview Mode Quick Actions
 async function handleCopy() {
   if (!currentId.value) return;
   try {
@@ -356,15 +440,6 @@ async function handleSave() {
     if (e?.code !== 'cancelled') {
       showToast(`保存失败: ${formatError(err)}`);
     }
-  }
-}
-
-async function handleAnnotate() {
-  if (!currentId.value) return;
-  try {
-    await openHistoryEditorWindow(currentId.value);
-  } catch (err) {
-    showToast(`打开标注编辑器失败: ${formatError(err)}`);
   }
 }
 
@@ -397,9 +472,53 @@ async function handleDelete() {
   }
 }
 
-// Stage Interactions
+// Annotate Mode Export Handlers
+async function handleAnnotatorExport(
+  action: 'copy' | 'save' | 'pin',
+  ops: BackendAnnotationOp[],
+  format: ExportFormat | null = null,
+) {
+  const id = currentId.value;
+  if (!id || annotatorBusy.value) return;
+  annotatorBusy.value = true;
+  try {
+    const result = await exportHistoryAnnotated(id, ops, action, null, format);
+    if (action === 'copy') {
+      showToast('已复制标注结果到剪贴板');
+    } else if (action === 'pin') {
+      showToast('已创建置顶贴图');
+    } else if (action === 'save') {
+      if (!result) return;
+      showToast(`已保存: ${result}`);
+    }
+    await refreshEntriesList();
+  } catch (err) {
+    const e = err as TauriErrorLike | undefined;
+    if (action === 'save' && e?.code === 'cancelled') {
+      return;
+    }
+    const label = action === 'copy' ? '复制' : action === 'pin' ? '贴图' : '保存';
+    showToast(`${label}失败: ${formatError(err)}`);
+  } finally {
+    annotatorBusy.value = false;
+  }
+}
+
+function handleAnnotatorCopy(ops: BackendAnnotationOp[]) {
+  void handleAnnotatorExport('copy', ops, null);
+}
+
+function handleAnnotatorSave(ops: BackendAnnotationOp[], format: ExportFormat) {
+  void handleAnnotatorExport('save', ops, format);
+}
+
+function handleAnnotatorPin(ops: BackendAnnotationOp[]) {
+  void handleAnnotatorExport('pin', ops, null);
+}
+
+// Stage Interactions (Preview Mode)
 function onStageWheel(e: WheelEvent) {
-  if (!imageSrc.value) return;
+  if (mode.value !== 'preview' || !imageSrc.value) return;
   e.preventDefault();
   if (e.deltaY < 0) {
     zoom('in');
@@ -432,6 +551,15 @@ function onImagePointerUp(e: PointerEvent) {
 }
 
 function onWindowKeydown(e: KeyboardEvent) {
+  if (mode.value === 'annotate') {
+    // AnnotationCanvas handles Esc when mounted; handle Esc if still loading or errored
+    if (e.key === 'Escape' && (loading.value || Boolean(errorText.value))) {
+      e.preventDefault();
+      exitAnnotateMode();
+    }
+    return;
+  }
+
   if (e.key === 'Escape') {
     e.preventDefault();
     void handleCloseWindow();
@@ -466,17 +594,33 @@ onMounted(async () => {
   void syncMaximizedState();
 
   try {
-    unlistenLoad = await listenEvent<{ id?: string }>('sniplet://history-preview-load', async (payload) => {
-      const targetId = payload?.id?.trim();
-      if (!targetId) return;
-      await refreshEntriesList();
-      await loadImageById(targetId);
-    });
+    const settings = await getSettings();
+    applyExportFormat(settings);
+  } catch {
+    // ignore outside Tauri
+  }
+
+  try {
+    unlistenLoad = await listenEvent<{ id?: string; mode?: string }>(
+      'sniplet://history-preview-load',
+      async (payload) => {
+        const targetId = payload?.id?.trim();
+        const nextMode = payload?.mode ? normalizePreviewMode(payload.mode) : mode.value;
+        await refreshEntriesList();
+        mode.value = nextMode;
+        if (targetId) {
+          await loadImageById(targetId);
+        } else if (nextMode === 'annotate') {
+          canvasKey.value += 1;
+        }
+      },
+    );
     unlistenHistoryUpdated = await listenEvent<void>('sniplet://history-updated', async () => {
       const prevList = entries.value.slice();
       await refreshEntriesList();
       if (currentId.value && !entries.value.some((item) => item.id === currentId.value)) {
-        const fallback = resolvePreviewIdAfterDelete(prevList, currentId.value) ?? entries.value[0]?.id ?? null;
+        const fallback =
+          resolvePreviewIdAfterDelete(prevList, currentId.value) ?? entries.value[0]?.id ?? null;
         if (fallback) {
           await loadImageById(fallback);
         } else {
@@ -484,12 +628,21 @@ onMounted(async () => {
         }
       }
     });
+    unlistenSettingsUpdated = await listenEvent<AppSettings>(
+      'sniplet://settings-updated',
+      (updated) => {
+        applyExportFormat(updated);
+      },
+    );
   } catch {
     // ignore outside Tauri
   }
 
+  const parsed = parsePreviewQuery(window.location.search);
+  mode.value = parsed.mode;
+
   await refreshEntriesList();
-  const initialId = parseQueryId(window.location.search) ?? entries.value[0]?.id ?? null;
+  const initialId = parsed.id ?? entries.value[0]?.id ?? null;
   if (initialId) {
     await loadImageById(initialId);
   } else {
@@ -509,11 +662,15 @@ onBeforeUnmount(() => {
     unlistenHistoryUpdated();
     unlistenHistoryUpdated = null;
   }
+  if (unlistenSettingsUpdated) {
+    unlistenSettingsUpdated();
+    unlistenSettingsUpdated = null;
+  }
 });
 </script>
 
 <template>
-  <div class="standalone-shell">
+  <div class="standalone-shell preview-shell">
     <header
       class="topbar standalone-topbar liquid-glass"
       data-tauri-drag-region
@@ -524,7 +681,40 @@ onBeforeUnmount(() => {
           <div class="brand" data-tauri-drag-region>
             <div class="brand-mark brand-mark-sm" data-tauri-drag-region>S</div>
             <div class="standalone-meta" data-tauri-drag-region>
-              <span class="standalone-title" data-tauri-drag-region>预览</span>
+              <div
+                id="preview-mode-switch"
+                class="segmented-control no-drag"
+                role="tablist"
+                aria-label="预览与标注模式切换"
+              >
+                <button
+                  id="btn-mode-preview"
+                  class="segment-btn"
+                  :class="{ active: mode === 'preview' }"
+                  role="tab"
+                  :aria-selected="mode === 'preview'"
+                  type="button"
+                  :disabled="annotatorBusy"
+                  @click="switchMode('preview')"
+                >
+                  <AppleIcon name="eye" :size="13" />
+                  <span>预览</span>
+                </button>
+                <button
+                  id="btn-mode-annotate"
+                  class="segment-btn"
+                  :class="{ active: mode === 'annotate' }"
+                  role="tab"
+                  :aria-selected="mode === 'annotate'"
+                  type="button"
+                  :disabled="annotatorBusy || !currentId"
+                  @click="switchMode('annotate')"
+                >
+                  <AppleIcon name="brush" :size="13" />
+                  <span>标注</span>
+                </button>
+              </div>
+
               <template v-if="currentEntry">
                 <span class="pill" data-tauri-drag-region>{{ formatSourceLabel(currentEntry.source) }}</span>
                 <span class="standalone-meta-item" data-tauri-drag-region>
@@ -541,7 +731,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div class="action-bar no-drag">
+          <div v-if="mode === 'preview'" class="action-bar no-drag">
             <div class="preview-zoom-group">
               <button
                 id="btn-preview-zoom-out"
@@ -610,16 +800,6 @@ onBeforeUnmount(() => {
               <span>保存</span>
             </button>
             <button
-              id="btn-preview-annotate"
-              class="btn btn-sm"
-              type="button"
-              :disabled="!currentId"
-              @click="handleAnnotate"
-            >
-              <AppleIcon name="brush" :size="14" />
-              <span>标注</span>
-            </button>
-            <button
               id="btn-preview-pin"
               class="btn btn-sm"
               type="button"
@@ -668,8 +848,9 @@ onBeforeUnmount(() => {
             id="btn-win-close"
             class="win-ctrl-btn win-ctrl-close"
             type="button"
-            title="关闭预览 (Esc)"
-            aria-label="关闭预览"
+            title="关闭窗口"
+            aria-label="关闭窗口"
+            :disabled="annotatorBusy"
             @click="handleCloseWindow"
           >
             <AppleIcon name="close" :size="13" />
@@ -678,23 +859,71 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <main
-      class="preview-stage"
-      :class="{ 'is-zoomed': zoomMode === 'custom', 'is-panning': isPanning }"
-      @wheel="onStageWheel"
-    >
-      <button
-        v-if="hasPrev"
-        id="btn-preview-prev"
-        class="lightbox-nav-btn liquid-glass-elevated prev"
-        type="button"
-        title="上一张 (←)"
-        aria-label="上一张"
-        @click="navigate(-1)"
+    <!-- Preview Mode -->
+    <template v-if="mode === 'preview'">
+      <main
+        class="preview-stage"
+        :class="{ 'is-zoomed': zoomMode === 'custom', 'is-panning': isPanning }"
+        @wheel="onStageWheel"
       >
-        <AppleIcon name="chevron-left" :size="20" />
-      </button>
+        <button
+          v-if="hasPrev"
+          id="btn-preview-prev"
+          class="lightbox-nav-btn liquid-glass-elevated prev"
+          type="button"
+          title="上一张 (←)"
+          aria-label="上一张"
+          @click="navigate(-1)"
+        >
+          <AppleIcon name="chevron-left" :size="20" />
+        </button>
 
+        <div v-if="loading && !imageSrc" class="annotator-state">
+          <div>正在加载高清原图...</div>
+        </div>
+        <div v-else-if="errorText" class="annotator-state error">
+          <div>{{ errorText }}</div>
+          <button v-if="currentId" class="btn btn-sm" type="button" @click="loadImageById(currentId)">
+            重试加载
+          </button>
+        </div>
+        <img
+          v-else-if="imageSrc"
+          ref="imgRef"
+          id="preview-image"
+          class="lightbox-image"
+          :class="{ 'is-fit': zoomMode === 'fit' }"
+          :style="imageStyle"
+          :src="imageSrc"
+          :alt="currentEntry ? `预览 ${currentEntry.width}×${currentEntry.height}` : '截图预览'"
+          draggable="false"
+          @dblclick="toggleFitOrActual"
+          @pointerdown="onImagePointerDown"
+          @pointermove="onImagePointerMove"
+          @pointerup="onImagePointerUp"
+          @pointercancel="onImagePointerUp"
+        />
+
+        <button
+          v-if="hasNext"
+          id="btn-preview-next"
+          class="lightbox-nav-btn liquid-glass-elevated next"
+          type="button"
+          title="下一张 (→)"
+          aria-label="下一张"
+          @click="navigate(1)"
+        >
+          <AppleIcon name="chevron-right" :size="20" />
+        </button>
+      </main>
+
+      <footer class="preview-statusbar">
+        <span>滚轮缩放 · 双击切换 1:1 / 适应 · 拖拽边缘自由调整窗口大小 · ← / → 切换 · Esc 关闭</span>
+      </footer>
+    </template>
+
+    <!-- Annotate Mode -->
+    <main v-else class="preview-annotate-body">
       <div v-if="loading && !imageSrc" class="annotator-state">
         <div>正在加载高清原图...</div>
       </div>
@@ -704,39 +933,21 @@ onBeforeUnmount(() => {
           重试加载
         </button>
       </div>
-      <img
+      <AnnotationCanvas
         v-else-if="imageSrc"
-        ref="imgRef"
-        id="preview-image"
-        class="lightbox-image"
-        :class="{ 'is-fit': zoomMode === 'fit' }"
-        :style="imageStyle"
-        :src="imageSrc"
-        :alt="currentEntry ? `预览 ${currentEntry.width}×${currentEntry.height}` : '截图预览'"
-        draggable="false"
-        @dblclick="toggleFitOrActual"
-        @pointerdown="onImagePointerDown"
-        @pointermove="onImagePointerMove"
-        @pointerup="onImagePointerUp"
-        @pointercancel="onImagePointerUp"
+        :key="`${currentId}-${canvasKey}`"
+        :image-url="imageSrc"
+        :image-width="displayWidth"
+        :image-height="displayHeight"
+        :default-format="defaultExportFormat"
+        :busy="annotatorBusy"
+        close-label="返回预览"
+        @copy="handleAnnotatorCopy"
+        @save="handleAnnotatorSave"
+        @pin="handleAnnotatorPin"
+        @close="exitAnnotateMode"
       />
-
-      <button
-        v-if="hasNext"
-        id="btn-preview-next"
-        class="lightbox-nav-btn liquid-glass-elevated next"
-        type="button"
-        title="下一张 (→)"
-        aria-label="下一张"
-        @click="navigate(1)"
-      >
-        <AppleIcon name="chevron-right" :size="20" />
-      </button>
     </main>
-
-    <footer class="preview-statusbar">
-      <span>滚轮缩放 · 双击切换 1:1 / 适应 · 拖拽边缘可自由调整窗口大小 · ← / → 切换 · Esc 关闭</span>
-    </footer>
   </div>
 
   <div

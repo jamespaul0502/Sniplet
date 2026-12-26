@@ -1258,19 +1258,7 @@ function onWindowKeydown(e: KeyboardEvent) {
   if (textInputVisible.value) return;
   if (e.key === 'Escape') {
     e.preventDefault();
-    if (
-      phase.value === 'annotate' &&
-      !isHistoryAnnotate.value &&
-      !payload?.initial_crop &&
-      annotationState.count() === 0
-    ) {
-      selection = null;
-      setSelectedOp(-1);
-      phase.value = 'select';
-      renderScene();
-    } else {
-      handleCancel();
-    }
+    handleCancel();
     return;
   }
   if ((e.key === 'Delete' || e.key === 'Backspace') && selectedOpIndex.value >= 0) {
@@ -1339,6 +1327,7 @@ async function revealOverlayAfterPaint(gen: number) {
     // Ignore outside Tauri host
   }
   if (gen !== initGeneration) return;
+  window.focus();
   positionFloatingElements();
   requestAnimationFrame(() => {
     if (gen === initGeneration) {

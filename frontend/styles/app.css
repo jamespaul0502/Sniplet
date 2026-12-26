@@ -871,7 +871,7 @@ select {
   flex-shrink: 0;
 }
 
-.editor-body {
+.preview-annotate-body {
   position: relative;
   flex: 1 1 auto;
   min-height: 0;

@@ -31,10 +31,12 @@ const props = withDefaults(
     imageHeight: number;
     defaultFormat?: ExportFormat;
     busy?: boolean;
+    closeLabel?: string;
   }>(),
   {
     defaultFormat: 'png',
     busy: false,
+    closeLabel: '关闭',
   },
 );
 
@@ -1067,14 +1069,15 @@ onBeforeUnmount(() => {
             <span>复制</span>
           </button>
           <button
-            class="btn btn-sm btn-icon btn-danger"
+            class="btn btn-sm btn-danger"
             type="button"
-            title="关闭 (Esc)"
-            aria-label="关闭"
+            :title="`${closeLabel} (Esc)`"
+            :aria-label="closeLabel"
             :disabled="busy"
             @click="handleClose"
           >
-            <AppleIcon name="close" :size="15" />
+            <AppleIcon name="close" :size="14" />
+            <span>{{ closeLabel }}</span>
           </button>
         </div>
       </div>

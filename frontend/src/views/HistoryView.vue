@@ -52,7 +52,6 @@ import {
   getSettings,
   listenEvent,
   listHistory,
-  openHistoryEditorWindow,
   openHistoryPreviewWindow,
   openScrollCaptureMode,
   pinHistoryItem,
@@ -420,7 +419,7 @@ async function handleExit() {
 
 async function handleOpenPreview(id: string) {
   try {
-    await openHistoryPreviewWindow(id);
+    await openHistoryPreviewWindow(id, 'preview');
   } catch (err) {
     showToast(`打开预览窗口失败: ${formatError(err)}`);
   }
@@ -428,7 +427,7 @@ async function handleOpenPreview(id: string) {
 
 async function handleOpenEditor(id: string) {
   try {
-    await openHistoryEditorWindow(id);
+    await openHistoryPreviewWindow(id, 'annotate');
   } catch (err) {
     showToast(`打开标注编辑器失败: ${formatError(err)}`);
   }
