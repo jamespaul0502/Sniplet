@@ -41,6 +41,18 @@ withDefaults(
       <rect x="4" y="5" width="16" height="14" rx="2.5" />
     </template>
 
+    <template v-else-if="name === 'rect-filled'">
+      <rect x="4" y="5" width="16" height="14" rx="2.5" fill="currentColor" />
+    </template>
+
+    <template v-else-if="name === 'circle'">
+      <circle cx="12" cy="12" r="7.5" />
+    </template>
+
+    <template v-else-if="name === 'ellipse'">
+      <ellipse cx="12" cy="12" rx="8.5" ry="5.5" />
+    </template>
+
     <template v-else-if="name === 'arrow'">
       <path d="M6 18 18 6" />
       <path d="M9.5 6H18v8.5" />

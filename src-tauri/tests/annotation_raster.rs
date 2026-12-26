@@ -1,5 +1,5 @@
 use sniplet_lib::annotate::{rasterize, AnnotationStack};
-use sniplet_lib::types::{AnnotationOp, RgbaImageData};
+use sniplet_lib::types::{AnnotationOp, MaskShape, RgbaImageData};
 
 fn build_textured_base(width: u32, height: u32) -> RgbaImageData {
     let mut pixels = vec![0u8; (width * height * 4) as usize];
@@ -145,6 +145,8 @@ fn all_six_annotation_tools_modify_expected_target_pixels() {
         width: 48,
         height: 48,
         block_size: 12,
+        shape: MaskShape::Rect,
+        rotation: 0.0,
         points: Vec::new(),
         brush_size: 0,
     };
@@ -170,6 +172,8 @@ fn all_six_annotation_tools_modify_expected_target_pixels() {
         width: 60,
         height: 60,
         radius: 6,
+        shape: MaskShape::Rect,
+        rotation: 0.0,
         points: Vec::new(),
         brush_size: 0,
     };
@@ -232,6 +236,8 @@ fn annotation_stack_undo_restores_exact_bytes_and_redo_reapplies() {
             width: 36,
             height: 36,
             block_size: 9,
+            shape: MaskShape::Rect,
+            rotation: 0.0,
             points: Vec::new(),
             brush_size: 0,
         },
@@ -241,6 +247,8 @@ fn annotation_stack_undo_restores_exact_bytes_and_redo_reapplies() {
             width: 60,
             height: 60,
             radius: 4,
+            shape: MaskShape::Rect,
+            rotation: 0.0,
             points: Vec::new(),
             brush_size: 0,
         },
@@ -462,6 +470,8 @@ fn brush_mode_mosaic_and_blur_modify_stroke_pixels_leave_distant_bbox_untouched_
         width: 0,
         height: 0,
         block_size: 10,
+        shape: MaskShape::Brush,
+        rotation: 0.0,
         points: vec![(25.0, 25.0), (115.0, 115.0)],
         brush_size: 20,
     };
@@ -489,6 +499,8 @@ fn brush_mode_mosaic_and_blur_modify_stroke_pixels_leave_distant_bbox_untouched_
         width: 0,
         height: 0,
         radius: 6,
+        shape: MaskShape::Brush,
+        rotation: 0.0,
         points: vec![(179.0, 108.0), (179.0, 148.0), (205.0, 148.0)],
         brush_size: 18,
     };
@@ -517,7 +529,9 @@ fn brush_mode_mosaic_and_blur_modify_stroke_pixels_leave_distant_bbox_untouched_
     let legacy_mosaic = r#"{"kind":"mosaic","x":10,"y":10,"width":20,"height":20,"block_size":8}"#;
     let parsed_m: AnnotationOp = serde_json::from_str(legacy_mosaic).expect("legacy mosaic JSON");
     match parsed_m {
-        AnnotationOp::Mosaic { points, brush_size, .. } => {
+        AnnotationOp::Mosaic { shape, rotation, points, brush_size, .. } => {
+            assert_eq!(shape, MaskShape::Rect);
+            assert_eq!(rotation, 0.0);
             assert!(points.is_empty());
             assert_eq!(brush_size, 0);
         }
@@ -526,10 +540,150 @@ fn brush_mode_mosaic_and_blur_modify_stroke_pixels_leave_distant_bbox_untouched_
     let legacy_blur = r#"{"kind":"blur","x":10,"y":10,"width":20,"height":20,"radius":5}"#;
     let parsed_b: AnnotationOp = serde_json::from_str(legacy_blur).expect("legacy blur JSON");
     match parsed_b {
-        AnnotationOp::Blur { points, brush_size, .. } => {
+        AnnotationOp::Blur { shape, rotation, points, brush_size, .. } => {
+            assert_eq!(shape, MaskShape::Rect);
+            assert_eq!(rotation, 0.0);
             assert!(points.is_empty());
             assert_eq!(brush_size, 0);
         }
         other => panic!("unexpected op: {other:?}"),
     }
+}
+
+#[test]
+fn four_shape_and_rotated_mosaic_and_blur_respect_masks_and_undo_restores_exact_bytes() {
+    let base = build_textured_base(240, 200);
+    let mut stack = AnnotationStack::new();
+
+    // 1. Circle Mosaic at [20..80, 20..80] (center (50, 50), r = 30):
+    // Interior pixels near center must be mosaicked, while bounding-box corner (21, 21) is outside circle!
+    let circle_mosaic = AnnotationOp::Mosaic {
+        x: 20,
+        y: 20,
+        width: 60,
+        height: 60,
+        block_size: 10,
+        shape: MaskShape::Circle,
+        rotation: 0.0,
+        points: Vec::new(),
+        brush_size: 0,
+    };
+    let cm_img = rasterize(&base, &[circle_mosaic.clone()]);
+    let mut changed_center = 0usize;
+    for py in 42..58 {
+        for px_x in 42..58 {
+            if px(&cm_img, px_x, py) != px(&base, px_x, py) {
+                changed_center += 1;
+            }
+        }
+    }
+    assert!(changed_center > 10, "circle mosaic must modify interior pixels");
+    assert_eq!(px(&cm_img, 21, 21), px(&base, 21, 21), "circle bbox TL corner must stay untouched");
+    assert_eq!(px(&cm_img, 78, 78), px(&base, 78, 78), "circle bbox BR corner must stay untouched");
+
+    // 2. Circle Blur centered on high-contrast split at x=180, y=130 ([150..210, 100..160]):
+    let circle_blur = AnnotationOp::Blur {
+        x: 150,
+        y: 100,
+        width: 60,
+        height: 60,
+        radius: 6,
+        shape: MaskShape::Circle,
+        rotation: 0.0,
+        points: Vec::new(),
+        brush_size: 0,
+    };
+    let cb_img = rasterize(&base, &[circle_blur.clone()]);
+    assert!(px(&cb_img, 179, 130)[0] < px(&base, 179, 130)[0]);
+    assert!(px(&cb_img, 180, 130)[0] > px(&base, 180, 130)[0]);
+    // Corner (151, 101) is outside inscribed circle (distance from (180,130) = ~41 > 30)
+    assert_eq!(px(&cb_img, 151, 101), px(&base, 151, 101));
+
+    // 3. Rotated Ellipse Mosaic (horizontal 100x28 rotated 90 deg -> vertical 28x100 around (100, 100)):
+    let rot_ellipse_mosaic = AnnotationOp::Mosaic {
+        x: 50,
+        y: 86,
+        width: 100,
+        height: 28,
+        block_size: 10,
+        shape: MaskShape::Ellipse,
+        rotation: std::f32::consts::FRAC_PI_2,
+        points: Vec::new(),
+        brush_size: 0,
+    };
+    let em_img = rasterize(&base, &[rot_ellipse_mosaic.clone()]);
+    // Vertical arm (100, 62..78) should have modified pixels
+    let mut changed_vert = 0usize;
+    for py in 60..80 {
+        for px_x in 94..106 {
+            if px(&em_img, px_x, py) != px(&base, px_x, py) {
+                changed_vert += 1;
+            }
+        }
+    }
+    assert!(changed_vert > 10, "90-deg rotated ellipse mosaic must modify vertical arm");
+    // Unrotated horizontal end (55, 100) must stay untouched
+    assert_eq!(px(&em_img, 55, 100), px(&base, 55, 100));
+    // Diagonal corner of vertical bbox (88, 52) is outside the ellipse
+    assert_eq!(px(&em_img, 88, 52), px(&base, 88, 52));
+
+    // 4. Rotated Rect Blur (wide horizontal 60x16 centered on (180, 130) rotated 90 deg -> vertical 16x60 along split x=180):
+    let rot_rect_blur = AnnotationOp::Blur {
+        x: 150,
+        y: 122,
+        width: 60,
+        height: 16,
+        radius: 6,
+        shape: MaskShape::Rect,
+        rotation: std::f32::consts::FRAC_PI_2,
+        points: Vec::new(),
+        brush_size: 0,
+    };
+    let rb_img = rasterize(&base, &[rot_rect_blur.clone()]);
+    // Along vertical split at (179, 108) -> blurred!
+    assert!(px(&rb_img, 179, 108)[0] < px(&base, 179, 108)[0]);
+    assert!(px(&rb_img, 180, 108)[0] > px(&base, 180, 108)[0]);
+    // Far unrotated horizontal end (155, 130) -> untouched!
+    assert_eq!(px(&rb_img, 155, 130), px(&base, 155, 130));
+
+    // 5. Rotated Brush Mosaic (horizontal stroke rotated 90 deg around (60, 100) -> vertical stroke):
+    let rot_brush_mosaic = AnnotationOp::Mosaic {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        block_size: 8,
+        shape: MaskShape::Brush,
+        rotation: std::f32::consts::FRAC_PI_2,
+        points: vec![(20.0, 100.0), (100.0, 100.0)],
+        brush_size: 16,
+    };
+    let rbm_img = rasterize(&base, &[rot_brush_mosaic.clone()]);
+    let mut changed_rot_brush = 0usize;
+    for py in 65..85 {
+        for px_x in 55..65 {
+            if px(&rbm_img, px_x, py) != px(&base, px_x, py) {
+                changed_rot_brush += 1;
+            }
+        }
+    }
+    assert!(changed_rot_brush > 10, "90-deg rotated brush mosaic must modify vertical stroke");
+    assert_eq!(px(&rbm_img, 24, 100), px(&base, 24, 100));
+
+    // 6. Legacy brush JSON (shape omitted => MaskShape::Rect, but non-empty points => treated as Brush!)
+    let legacy_brush_json = r#"{"kind":"mosaic","x":0,"y":0,"width":0,"height":0,"block_size":8,"points":[[30.0,30.0],[70.0,70.0]],"brush_size":16}"#;
+    let legacy_brush_op: AnnotationOp = serde_json::from_str(legacy_brush_json).expect("legacy brush mosaic JSON");
+    let lb_img = rasterize(&base, &[legacy_brush_op]);
+    assert_ne!(lb_img.pixels, base.pixels);
+    assert_eq!(px(&lb_img, 68, 32), px(&base, 68, 32));
+
+    // 7. Undo/redo restores exact byte-identical base image
+    stack.push(circle_mosaic);
+    stack.push(circle_blur);
+    stack.push(rot_ellipse_mosaic);
+    stack.push(rot_rect_blur);
+    stack.push(rot_brush_mosaic);
+    assert_ne!(rasterize(&base, stack.ops()).pixels, base.pixels);
+    while stack.undo().is_some() {}
+    assert_eq!(rasterize(&base, stack.ops()).pixels, base.pixels);
 }

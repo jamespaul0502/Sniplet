@@ -18,7 +18,7 @@ export type ToolKind = 'rect' | 'arrow' | 'brush' | 'text' | 'mosaic' | 'blur';
 
 export type EditorTool = ToolKind;
 
-export type MaskShape = 'rect' | 'brush';
+export type MaskShape = 'rect' | 'circle' | 'ellipse' | 'brush';
 
 export interface RectOp {
   kind: 'rect';
@@ -67,6 +67,8 @@ export interface MosaicOp {
   width: number;
   height: number;
   block_size: number;
+  shape?: MaskShape;
+  rotation?: number;
   points?: Array<[number, number]>;
   brush_size?: number;
 }
@@ -78,6 +80,8 @@ export interface BlurOp {
   width: number;
   height: number;
   radius: number;
+  shape?: MaskShape;
+  rotation?: number;
   points?: Array<[number, number]>;
   brush_size?: number;
 }
@@ -161,6 +165,9 @@ export type ThemeMode = 'system' | 'light' | 'dark';
 export type IconName =
   | 'select'
   | 'rect'
+  | 'rect-filled'
+  | 'circle'
+  | 'ellipse'
   | 'arrow'
   | 'brush'
   | 'text'

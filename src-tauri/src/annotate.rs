@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Gdi::{
     TRANSPARENT,
 };
 
-use crate::types::{AnnotationOp, RgbaImageData};
+use crate::types::{AnnotationOp, MaskShape, RgbaImageData};
 
 #[derive(Debug, Clone, Default)]
 pub struct AnnotationStack {
@@ -1115,15 +1115,75 @@ fn draw_text(
     }
 }
 
+fn resolve_effective_mask_shape(shape: MaskShape, points: &[(f32, f32)]) -> MaskShape {
+    if shape == MaskShape::Rect && !points.is_empty() {
+        MaskShape::Brush
+    } else {
+        shape
+    }
+}
+
 fn build_stroke_mask(
     img_w: u32,
     img_h: u32,
     points: &[(f32, f32)],
     brush_size: u32,
+    rotation: f32,
 ) -> Option<(i32, i32, i32, i32, Vec<bool>)> {
     if points.is_empty() || img_w == 0 || img_h == 0 {
         return None;
     }
+
+    let theta = sanitize_rotation(rotation);
+    let rotated_storage: Vec<(f32, f32)>;
+    let pts: &[(f32, f32)] = if theta != 0.0 {
+        let mut rmin_x = f64::INFINITY;
+        let mut rmin_y = f64::INFINITY;
+        let mut rmax_x = f64::NEG_INFINITY;
+        let mut rmax_y = f64::NEG_INFINITY;
+        for &(px, py) in points {
+            let fx = px as f64;
+            let fy = py as f64;
+            if fx.is_finite() && fy.is_finite() {
+                rmin_x = rmin_x.min(fx);
+                rmin_y = rmin_y.min(fy);
+                rmax_x = rmax_x.max(fx);
+                rmax_y = rmax_y.max(fy);
+            }
+        }
+        if !rmin_x.is_finite() {
+            return None;
+        }
+        let cx = (rmin_x + rmax_x) * 0.5;
+        let cy = (rmin_y + rmax_y) * 0.5;
+        let cos_t = theta.cos();
+        let sin_t = theta.sin();
+        rotated_storage = points
+            .iter()
+            .filter_map(|&(px, py)| {
+                let fx = px as f64;
+                let fy = py as f64;
+                if !fx.is_finite() || !fy.is_finite() {
+                    return None;
+                }
+                let dx = fx - cx;
+                let dy = fy - cy;
+                let rx = cx + dx * cos_t - dy * sin_t;
+                let ry = cy + dx * sin_t + dy * cos_t;
+                if rx.is_finite() && ry.is_finite() {
+                    Some((rx as f32, ry as f32))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if rotated_storage.is_empty() {
+            return None;
+        }
+        &rotated_storage
+    } else {
+        points
+    };
 
     let max_bs = img_w.max(img_h).max(8).saturating_mul(2);
     let radius_stroke = (brush_size.clamp(8, max_bs) as f64) * 0.5;
@@ -1134,7 +1194,7 @@ fn build_stroke_mask(
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     let mut finite_count = 0usize;
-    for &(px, py) in points {
+    for &(px, py) in pts {
         let fx = px as f64;
         let fy = py as f64;
         if fx.is_finite() && fy.is_finite() {
@@ -1161,9 +1221,9 @@ fn build_stroke_mask(
     let bh = (cy1 - cy0) as usize;
     let mut mask = vec![false; bw * bh];
 
-    if points.len() == 1 {
-        let sx = points[0].0 as f64;
-        let sy = points[0].1 as f64;
+    if pts.len() == 1 {
+        let sx = pts[0].0 as f64;
+        let sy = pts[0].1 as f64;
         if sx.is_finite() && sy.is_finite() {
             let lx0 = (sx - margin).floor().max(cx0 as f64).min(cx1 as f64) as i32;
             let lx1 = (sx + margin).ceil().max(cx0 as f64).min(cx1 as f64) as i32;
@@ -1179,7 +1239,7 @@ fn build_stroke_mask(
             }
         }
     } else {
-        for seg in points.windows(2) {
+        for seg in pts.windows(2) {
             let ax = seg[0].0 as f64;
             let ay = seg[0].1 as f64;
             let bx = seg[1].0 as f64;
@@ -1202,6 +1262,90 @@ fn build_stroke_mask(
                         mask[idx] = true;
                     }
                 }
+            }
+        }
+    }
+
+    Some((cx0, cy0, cx1, cy1, mask))
+}
+
+fn build_geom_mask(
+    img_w: u32,
+    img_h: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    shape: MaskShape,
+    rotation: f32,
+) -> Option<(i32, i32, i32, i32, Vec<bool>)> {
+    if width == 0 || height == 0 || img_w == 0 || img_h == 0 {
+        return None;
+    }
+
+    let hw = (width as f64) * 0.5;
+    let hh = (height as f64) * 0.5;
+    let cx = (x as f64) + hw;
+    let cy = (y as f64) + hh;
+    if !cx.is_finite() || !cy.is_finite() {
+        return None;
+    }
+
+    let (rx, ry) = match shape {
+        MaskShape::Circle => {
+            let r = hw.min(hh);
+            (r, r)
+        }
+        MaskShape::Rect | MaskShape::Ellipse | MaskShape::Brush => (hw, hh),
+    };
+    if rx <= 0.0 || ry <= 0.0 {
+        return None;
+    }
+
+    let theta = sanitize_rotation(rotation);
+    let cos_t = theta.cos();
+    let sin_t = theta.sin();
+
+    let (bound_hw, bound_hh) = match shape {
+        MaskShape::Circle => (rx + 1.0, ry + 1.0),
+        _ => (
+            rx * cos_t.abs() + ry * sin_t.abs() + 1.0,
+            rx * sin_t.abs() + ry * cos_t.abs() + 1.0,
+        ),
+    };
+
+    let cx0 = (cx - bound_hw).floor().max(0.0).min(img_w as f64) as i32;
+    let cy0 = (cy - bound_hh).floor().max(0.0).min(img_h as f64) as i32;
+    let cx1 = (cx + bound_hw).ceil().max(0.0).min(img_w as f64) as i32;
+    let cy1 = (cy + bound_hh).ceil().max(0.0).min(img_h as f64) as i32;
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return None;
+    }
+
+    let bw = (cx1 - cx0) as usize;
+    let bh = (cy1 - cy0) as usize;
+    let mut mask = vec![false; bw * bh];
+    let inv_rx = 1.0 / rx;
+    let inv_ry = 1.0 / ry;
+
+    for ly in 0..bh {
+        let dy = ((cy0 as usize + ly) as f64 + 0.5) - cy;
+        let row = ly * bw;
+        for lx_i in 0..bw {
+            let dx = ((cx0 as usize + lx_i) as f64 + 0.5) - cx;
+            let lx = dx * cos_t + dy * sin_t;
+            let ly_rot = -dx * sin_t + dy * cos_t;
+            let inside = match shape {
+                MaskShape::Rect => lx.abs() <= rx && ly_rot.abs() <= ry,
+                MaskShape::Circle | MaskShape::Ellipse => {
+                    let nx = lx * inv_rx;
+                    let ny = ly_rot * inv_ry;
+                    nx * nx + ny * ny <= 1.0
+                }
+                MaskShape::Brush => false,
+            };
+            if inside {
+                mask[row + lx_i] = true;
             }
         }
     }
@@ -1288,16 +1432,26 @@ fn draw_mosaic(
     width: u32,
     height: u32,
     block_size: u32,
+    shape: MaskShape,
+    rotation: f32,
     points: &[(f32, f32)],
     brush_size: u32,
 ) {
-    if points.is_empty() {
+    let eff_shape = resolve_effective_mask_shape(shape, points);
+    let theta = sanitize_rotation(rotation);
+
+    if eff_shape == MaskShape::Rect && theta == 0.0 {
         draw_mosaic_rect(pixels, img_w, img_h, x, y, width, height, block_size);
         return;
     }
 
-    let Some((cx0, cy0, cx1, cy1, mask)) = build_stroke_mask(img_w, img_h, points, brush_size)
-    else {
+    let mask_opt = match eff_shape {
+        MaskShape::Brush => build_stroke_mask(img_w, img_h, points, brush_size, rotation),
+        MaskShape::Rect | MaskShape::Circle | MaskShape::Ellipse => {
+            build_geom_mask(img_w, img_h, x, y, width, height, eff_shape, rotation)
+        }
+    };
+    let Some((cx0, cy0, cx1, cy1, mask)) = mask_opt else {
         return;
     };
 
@@ -1488,16 +1642,26 @@ fn draw_blur(
     width: u32,
     height: u32,
     radius: u32,
+    shape: MaskShape,
+    rotation: f32,
     points: &[(f32, f32)],
     brush_size: u32,
 ) {
-    if points.is_empty() {
+    let eff_shape = resolve_effective_mask_shape(shape, points);
+    let theta = sanitize_rotation(rotation);
+
+    if eff_shape == MaskShape::Rect && theta == 0.0 {
         draw_blur_rect(pixels, img_w, img_h, x, y, width, height, radius);
         return;
     }
 
-    let Some((cx0, cy0, cx1, cy1, mask)) = build_stroke_mask(img_w, img_h, points, brush_size)
-    else {
+    let mask_opt = match eff_shape {
+        MaskShape::Brush => build_stroke_mask(img_w, img_h, points, brush_size, rotation),
+        MaskShape::Rect | MaskShape::Circle | MaskShape::Ellipse => {
+            build_geom_mask(img_w, img_h, x, y, width, height, eff_shape, rotation)
+        }
+    };
+    let Some((cx0, cy0, cx1, cy1, mask)) = mask_opt else {
         return;
     };
 
@@ -1638,6 +1802,8 @@ pub fn rasterize(base: &RgbaImageData, ops: &[AnnotationOp]) -> RgbaImageData {
                 width,
                 height,
                 block_size,
+                shape,
+                rotation,
                 points,
                 brush_size,
             } => draw_mosaic(
@@ -1649,6 +1815,8 @@ pub fn rasterize(base: &RgbaImageData, ops: &[AnnotationOp]) -> RgbaImageData {
                 *width,
                 *height,
                 *block_size,
+                *shape,
+                *rotation,
                 points,
                 *brush_size,
             ),
@@ -1658,6 +1826,8 @@ pub fn rasterize(base: &RgbaImageData, ops: &[AnnotationOp]) -> RgbaImageData {
                 width,
                 height,
                 radius,
+                shape,
+                rotation,
                 points,
                 brush_size,
             } => draw_blur(
@@ -1669,6 +1839,8 @@ pub fn rasterize(base: &RgbaImageData, ops: &[AnnotationOp]) -> RgbaImageData {
                 *width,
                 *height,
                 *radius,
+                *shape,
+                *rotation,
                 points,
                 *brush_size,
             ),
@@ -1824,6 +1996,8 @@ mod tests {
                 width: 20,
                 height: 20,
                 block_size: 4,
+                shape: MaskShape::Rect,
+                rotation: 0.0,
                 points: Vec::new(),
                 brush_size: 0,
             }],
@@ -1841,6 +2015,8 @@ mod tests {
                 width: 20,
                 height: 20,
                 radius: 2,
+                shape: MaskShape::Rect,
+                rotation: 0.0,
                 points: Vec::new(),
                 brush_size: 0,
             }],
@@ -1883,6 +2059,8 @@ mod tests {
                 width: 0,
                 height: 5,
                 block_size: 4,
+                shape: MaskShape::Rect,
+                rotation: 0.0,
                 points: Vec::new(),
                 brush_size: 0,
             },
@@ -1892,6 +2070,8 @@ mod tests {
                 width: 5,
                 height: 0,
                 radius: 2,
+                shape: MaskShape::Rect,
+                rotation: 0.0,
                 points: Vec::new(),
                 brush_size: 0,
             },
@@ -1945,6 +2125,8 @@ mod tests {
                     width: 15,
                     height: 11,
                     radius,
+                    shape: MaskShape::Rect,
+                    rotation: 0.0,
                     points: Vec::new(),
                     brush_size: 0,
                 }],

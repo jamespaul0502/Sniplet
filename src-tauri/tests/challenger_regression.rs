@@ -1,6 +1,6 @@
 use sniplet_lib::annotate::rasterize;
 use sniplet_lib::history::HistoryStore;
-use sniplet_lib::types::{AnnotationOp, RgbaImageData};
+use sniplet_lib::types::{AnnotationOp, MaskShape, RgbaImageData};
 
 fn solid_rgba(w: u32, h: u32, c: [u8; 4]) -> RgbaImageData {
     let mut px = Vec::with_capacity((w * h * 4) as usize);
@@ -94,6 +94,30 @@ fn regression_rasterize_mosaic_and_blur_u32_max_do_not_panic_or_hang() {
                 width: 16,
                 height: 16,
                 block_size: u32::MAX,
+                shape: MaskShape::Rect,
+                rotation: 0.0,
+                points: Vec::new(),
+                brush_size: 0,
+            },
+            AnnotationOp::Mosaic {
+                x: i32::MIN,
+                y: i32::MAX,
+                width: u32::MAX,
+                height: u32::MAX,
+                block_size: u32::MAX,
+                shape: MaskShape::Ellipse,
+                rotation: f32::NAN,
+                points: Vec::new(),
+                brush_size: 0,
+            },
+            AnnotationOp::Mosaic {
+                x: 0,
+                y: 0,
+                width: u32::MAX,
+                height: u32::MAX,
+                block_size: 8,
+                shape: MaskShape::Circle,
+                rotation: f32::INFINITY,
                 points: Vec::new(),
                 brush_size: 0,
             },
@@ -103,6 +127,8 @@ fn regression_rasterize_mosaic_and_blur_u32_max_do_not_panic_or_hang() {
                 width: 0,
                 height: 0,
                 block_size: u32::MAX,
+                shape: MaskShape::Brush,
+                rotation: 1.23,
                 points: vec![(-1e20, -1e20), (1e20, 1e20)],
                 brush_size: u32::MAX,
             },
@@ -119,6 +145,19 @@ fn regression_rasterize_mosaic_and_blur_u32_max_do_not_panic_or_hang() {
                 width: 16,
                 height: 16,
                 radius: u32::MAX,
+                shape: MaskShape::Rect,
+                rotation: f32::NEG_INFINITY,
+                points: Vec::new(),
+                brush_size: 0,
+            },
+            AnnotationOp::Blur {
+                x: -100,
+                y: -100,
+                width: u32::MAX,
+                height: u32::MAX,
+                radius: u32::MAX,
+                shape: MaskShape::Circle,
+                rotation: 0.78,
                 points: Vec::new(),
                 brush_size: 0,
             },
@@ -128,6 +167,8 @@ fn regression_rasterize_mosaic_and_blur_u32_max_do_not_panic_or_hang() {
                 width: 0,
                 height: 0,
                 radius: u32::MAX,
+                shape: MaskShape::Brush,
+                rotation: f32::NAN,
                 points: vec![(-1e20, 1e20), (1e20, -1e20)],
                 brush_size: u32::MAX,
             },

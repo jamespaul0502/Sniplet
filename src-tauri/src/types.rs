@@ -65,6 +65,16 @@ pub struct WindowInfo {
     pub pid: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MaskShape {
+    #[default]
+    Rect,
+    Circle,
+    Ellipse,
+    Brush,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AnnotationOp {
@@ -110,6 +120,10 @@ pub enum AnnotationOp {
         height: u32,
         block_size: u32,
         #[serde(default)]
+        shape: MaskShape,
+        #[serde(default)]
+        rotation: f32,
+        #[serde(default)]
         points: Vec<(f32, f32)>,
         #[serde(default)]
         brush_size: u32,
@@ -120,6 +134,10 @@ pub enum AnnotationOp {
         width: u32,
         height: u32,
         radius: u32,
+        #[serde(default)]
+        shape: MaskShape,
+        #[serde(default)]
+        rotation: f32,
         #[serde(default)]
         points: Vec<(f32, f32)>,
         #[serde(default)]

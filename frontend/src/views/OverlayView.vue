@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import AppleIcon from '../components/AppleIcon.vue';
+import AnnotationToolbars from '../components/AnnotationToolbars.vue';
 import {
   copyAnnotatedToClipboard,
   getActiveCaptureSession,
@@ -18,12 +19,15 @@ import {
   computeToolbarPosition,
   drawOpSelectionOverlay,
   getHandleCursor,
+  getMaskShape,
   getRectHandlePositions,
   hexToRgba,
   hitTestHandle,
   hitTestOp,
   hitTestRectHandle,
+  isEditableShape,
   normalizeRect,
+  normalizeSquareRect,
   renderAnnotations,
   resizeRectByHandle,
   resolveMonitorClientBounds,
@@ -32,44 +36,21 @@ import {
   type RectResizeHandle,
   type TransformHandle,
 } from '../lib/annotation-state';
+import {
+  loadToolSettings,
+  saveToolSettings,
+  type PerToolSettings,
+} from '../lib/tool-settings';
 import type {
   AnnotationOp,
   AppSettings,
   CaptureSessionPayload,
-  EditorTool,
   ExportFormat,
-  IconName,
-  MaskShape,
   Point,
   Rect,
   TauriErrorLike,
+  ToolKind,
 } from '../types/sniplet';
-
-const TOOLS: Array<{ kind: EditorTool; icon: IconName; label: string }> = [
-  { kind: 'rect', icon: 'rect', label: '矩形' },
-  { kind: 'arrow', icon: 'arrow', label: '箭头' },
-  { kind: 'brush', icon: 'brush', label: '画笔' },
-  { kind: 'text', icon: 'text', label: '文字' },
-  { kind: 'mosaic', icon: 'mosaic', label: '马赛克' },
-  { kind: 'blur', icon: 'blur', label: '模糊' },
-];
-
-const COLORS: Array<{ hex: string; label: string }> = [
-  { hex: '#ef4444', label: '红色' },
-  { hex: '#f59e0b', label: '橙色' },
-  { hex: '#eab308', label: '黄色' },
-  { hex: '#22c55e', label: '绿色' },
-  { hex: '#3b82f6', label: '蓝色' },
-  { hex: '#ffffff', label: '白色' },
-];
-
-const FONT_SIZES = [14, 18, 24, 32, 48, 64] as const;
-const MASK_BRUSH_SIZES = [
-  { size: 14, label: '细 (14px)' },
-  { size: 24, label: '中 (24px)' },
-  { size: 36, label: '粗 (36px)' },
-  { size: 52, label: '特粗 (52px)' },
-] as const;
 
 type OverlayPhase = 'select' | 'annotate' | 'scroll_ready';
 
@@ -83,17 +64,14 @@ const annotationState = new AnnotationState();
 const isHistoryAnnotate = ref(false);
 const isScrollMode = ref(false);
 const phase = ref<OverlayPhase>('select');
-const activeTool = ref<EditorTool>('rect');
-const activeColorHex = ref('#ef4444');
-const strokeWidth = ref(4);
-const fontSize = ref(24);
-const maskShape = ref<MaskShape>('rect');
-const maskBrushSize = ref(24);
+const activeTool = ref<ToolKind | null>(null);
+const subbarOpen = ref(false);
+const subbarPlacement = ref<'below' | 'above'>('below');
+const toolSettings = ref<PerToolSettings>(loadToolSettings());
 const exportFormat = ref<ExportFormat>('png');
 const canUndo = ref(false);
 const canRedo = ref(false);
 const selectedOpIndex = ref(-1);
-const selectedOpKind = ref<AnnotationOp['kind'] | null>(null);
 const canvasCursor = ref('crosshair');
 
 const selectionInfoVisible = ref(false);
@@ -109,17 +87,6 @@ const textInputValue = ref('');
 const textInputStyle = ref<Record<string, string>>({});
 
 const hasSelectedOp = computed(() => selectedOpIndex.value >= 0);
-const isMaskTool = computed(() => activeTool.value === 'mosaic' || activeTool.value === 'blur');
-const showFontSizeControl = computed(
-  () => activeTool.value === 'text' || selectedOpKind.value === 'text',
-);
-const fontSizeOptions = computed(() => {
-  const set = new Set<number>(FONT_SIZES);
-  if (Number.isFinite(fontSize.value) && fontSize.value >= 10) {
-    set.add(Math.round(fontSize.value));
-  }
-  return Array.from(set).sort((a, b) => a - b);
-});
 
 let initGeneration = 0;
 let payload: CaptureSessionPayload | null = null;
@@ -150,10 +117,6 @@ let unlistenSettingsUpdated: (() => void) | null = null;
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
-}
-
-function isEditableShape(op: AnnotationOp): boolean {
-  return op.kind === 'rect' || op.kind === 'arrow' || op.kind === 'brush' || op.kind === 'text';
 }
 
 function getCanvasToCssScale(): number {
@@ -239,13 +202,35 @@ function setSelectedOp(index: number) {
   if (index >= 0 && index < ops.length) {
     selectedOpIndex.value = index;
     const op = ops[index];
-    selectedOpKind.value = op.kind;
+    if (subbarOpen.value) {
+      activeTool.value = op.kind;
+    }
     if (op.kind === 'text') {
-      fontSize.value = Math.max(10, Math.round(op.font_size ?? 24));
+      toolSettings.value = {
+        ...toolSettings.value,
+        text: { ...toolSettings.value.text, fontSize: Math.max(10, Math.round(op.font_size ?? 24)) },
+      };
+    } else if (op.kind === 'mosaic') {
+      toolSettings.value = {
+        ...toolSettings.value,
+        mosaic: {
+          ...toolSettings.value.mosaic,
+          shape: getMaskShape(op),
+          blockSize: Math.max(4, Math.min(32, Math.round(op.block_size ?? 12))),
+        },
+      };
+    } else if (op.kind === 'blur') {
+      toolSettings.value = {
+        ...toolSettings.value,
+        blur: {
+          ...toolSettings.value.blur,
+          shape: getMaskShape(op),
+          radius: Math.max(2, Math.min(24, Math.round(op.radius ?? 8))),
+        },
+      };
     }
   } else {
     selectedOpIndex.value = -1;
-    selectedOpKind.value = null;
   }
 }
 
@@ -255,14 +240,148 @@ function syncUndoRedo() {
   const ops = annotationState.getOps();
   if (selectedOpIndex.value >= ops.length || selectedOpIndex.value < 0) {
     selectedOpIndex.value = -1;
-    selectedOpKind.value = null;
-  } else {
-    const op = ops[selectedOpIndex.value];
-    selectedOpKind.value = op.kind;
-    if (op.kind === 'text') {
-      fontSize.value = Math.max(10, Math.round(op.font_size ?? 24));
-    }
   }
+}
+
+function onToolClick(kind: ToolKind) {
+  if (activeTool.value === kind) {
+    subbarOpen.value = !subbarOpen.value;
+  } else {
+    activeTool.value = kind;
+    subbarOpen.value = true;
+  }
+  nextTick(() => positionFloatingElements());
+}
+
+function patchToolSettings<K extends keyof PerToolSettings>(
+  key: K,
+  patch: Partial<PerToolSettings[K]>,
+) {
+  toolSettings.value = {
+    ...toolSettings.value,
+    [key]: { ...toolSettings.value[key], ...patch },
+  };
+  saveToolSettings(toolSettings.value);
+}
+
+function applySelectedOpUpdate(updater: (op: AnnotationOp) => AnnotationOp | null) {
+  if (selectedOpIndex.value < 0) return;
+  const ops = annotationState.getOps();
+  const curr = ops[selectedOpIndex.value];
+  if (!curr) return;
+  const next = updater(curr);
+  if (!next) return;
+  annotationState.replaceAt(selectedOpIndex.value, next);
+  syncUndoRedo();
+  renderScene();
+}
+
+function onUpdateRect(patch: Partial<PerToolSettings['rect']>) {
+  patchToolSettings('rect', patch);
+  applySelectedOpUpdate((op) => {
+    if (op.kind !== 'rect') return null;
+    return {
+      ...op,
+      color: patch.color !== undefined ? hexToRgba(patch.color) : op.color,
+      stroke_width: patch.strokeWidth !== undefined ? patch.strokeWidth : op.stroke_width,
+      filled: patch.filled !== undefined ? patch.filled : op.filled,
+    };
+  });
+}
+
+function onUpdateArrow(patch: Partial<PerToolSettings['arrow']>) {
+  patchToolSettings('arrow', patch);
+  applySelectedOpUpdate((op) => {
+    if (op.kind !== 'arrow') return null;
+    return {
+      ...op,
+      color: patch.color !== undefined ? hexToRgba(patch.color) : op.color,
+      stroke_width: patch.strokeWidth !== undefined ? patch.strokeWidth : op.stroke_width,
+    };
+  });
+}
+
+function onUpdateBrush(patch: Partial<PerToolSettings['brush']>) {
+  patchToolSettings('brush', patch);
+  applySelectedOpUpdate((op) => {
+    if (op.kind !== 'brush') return null;
+    return {
+      ...op,
+      color: patch.color !== undefined ? hexToRgba(patch.color) : op.color,
+      stroke_width: patch.strokeWidth !== undefined ? patch.strokeWidth : op.stroke_width,
+    };
+  });
+}
+
+function onUpdateText(patch: Partial<PerToolSettings['text']>) {
+  patchToolSettings('text', patch);
+  if (textInputVisible.value) {
+    textInputStyle.value = {
+      ...textInputStyle.value,
+      color: toolSettings.value.text.color,
+      fontSize: `${computeInlineCssFontSize(toolSettings.value.text.fontSize)}px`,
+    };
+  }
+  applySelectedOpUpdate((op) => {
+    if (op.kind !== 'text') return null;
+    return {
+      ...op,
+      color: patch.color !== undefined ? hexToRgba(patch.color) : op.color,
+      font_size: patch.fontSize !== undefined ? patch.fontSize : op.font_size,
+    };
+  });
+}
+
+function onUpdateMosaic(patch: Partial<PerToolSettings['mosaic']>) {
+  patchToolSettings('mosaic', patch);
+  if (patch.shape !== undefined) {
+    nextTick(() => positionFloatingElements());
+  }
+  applySelectedOpUpdate((op) => {
+    if (op.kind !== 'mosaic') return null;
+    const nextOp = { ...op };
+    if (patch.blockSize !== undefined) {
+      nextOp.block_size = patch.blockSize;
+    }
+    if (patch.brushSize !== undefined && getMaskShape(op) === 'brush') {
+      nextOp.brush_size = patch.brushSize;
+    }
+    if (patch.shape !== undefined && patch.shape !== 'brush' && getMaskShape(op) !== 'brush') {
+      nextOp.shape = patch.shape;
+      if (patch.shape === 'circle') {
+        const side = Math.max(nextOp.width, nextOp.height);
+        nextOp.width = side;
+        nextOp.height = side;
+      }
+    }
+    return nextOp;
+  });
+}
+
+function onUpdateBlur(patch: Partial<PerToolSettings['blur']>) {
+  patchToolSettings('blur', patch);
+  if (patch.shape !== undefined) {
+    nextTick(() => positionFloatingElements());
+  }
+  applySelectedOpUpdate((op) => {
+    if (op.kind !== 'blur') return null;
+    const nextOp = { ...op };
+    if (patch.radius !== undefined) {
+      nextOp.radius = patch.radius;
+    }
+    if (patch.brushSize !== undefined && getMaskShape(op) === 'brush') {
+      nextOp.brush_size = patch.brushSize;
+    }
+    if (patch.shape !== undefined && patch.shape !== 'brush' && getMaskShape(op) !== 'brush') {
+      nextOp.shape = patch.shape;
+      if (patch.shape === 'circle') {
+        const side = Math.max(nextOp.width, nextOp.height);
+        nextOp.width = side;
+        nextOp.height = side;
+      }
+    }
+    return nextOp;
+  });
 }
 
 function getSafeMonitorClientBounds() {
@@ -320,14 +439,32 @@ function positionFloatingElements() {
     scrollBarVisible.value = false;
     toolbarVisible.value = true;
     nextTick(() => {
-      const tbRect = toolbarRef.value?.getBoundingClientRect();
+      const tbEl = toolbarRef.value;
+      const tbRect = tbEl?.getBoundingClientRect();
       if (!tbRect) return;
+
+      // Determine whether Row 2 fits cleanly below Row 1 or should flip above Row 1
+      const margin = 8;
+      const spaceBelowSel = safeBottom - margin - (clientSel.top + clientSel.height + 10);
+      const estimatedFullHeight = subbarOpen.value ? tbRect.height : tbRect.height + 48;
+      const fitsBelow = spaceBelowSel >= estimatedFullHeight;
+      const fitsAboveSel = clientSel.top - 10 - (safeBounds.top + margin) >= tbRect.height;
+
+      if (fitsBelow) {
+        subbarPlacement.value = 'below';
+      } else if (fitsAboveSel) {
+        subbarPlacement.value = 'above';
+      } else {
+        // Fullscreen or tall selection: anchor inside bottom-center with subbar opening upward
+        subbarPlacement.value = 'above';
+      }
+
       const pos = computeToolbarPosition(
         clientSel,
         { width: tbRect.width, height: tbRect.height },
         safeBounds,
         'right',
-        8,
+        margin,
       );
       toolbarStyle.value = {
         left: `${pos.left}px`,
@@ -445,7 +582,6 @@ function renderScene() {
     }
   }
 
-  // Draw active annotation selection handles on top (not clipped so rotation knob above edge stays visible)
   if (
     phase.value === 'annotate' &&
     selectedOpIndex.value >= 0 &&
@@ -487,7 +623,8 @@ function releaseSessionMemory() {
   opTransformOriginal = null;
   opTransformPreview = null;
   selectedOpIndex.value = -1;
-  selectedOpKind.value = null;
+  activeTool.value = null;
+  subbarOpen.value = false;
   editingTextOpIndex = -1;
   selection = null;
   hoverWindowRect = null;
@@ -523,8 +660,8 @@ function openInlineTextEditor(
   pt: Point,
   initialText = '',
   editIndex = -1,
-  colorCss = activeColorHex.value,
-  canvasFs = fontSize.value,
+  colorCss = toolSettings.value.text.color,
+  canvasFs = toolSettings.value.text.fontSize,
 ) {
   const canvas = canvasRef.value;
   if (!canvas) return;
@@ -557,6 +694,7 @@ function commitInlineText(save: boolean) {
   editingTextOpIndex = -1;
 
   if (save && txt && pendingTextPos) {
+    const fs = Math.max(10, Math.round(toolSettings.value.text.fontSize));
     if (editIdx >= 0) {
       const ops = annotationState.getOps();
       const orig = ops[editIdx];
@@ -564,7 +702,7 @@ function commitInlineText(save: boolean) {
         annotationState.replaceAt(editIdx, {
           ...orig,
           text: txt,
-          font_size: Math.max(10, Math.round(fontSize.value)),
+          font_size: fs,
         });
         setSelectedOp(editIdx);
         syncUndoRedo();
@@ -576,8 +714,8 @@ function commitInlineText(save: boolean) {
         x: pendingTextPos.x,
         y: pendingTextPos.y,
         text: txt,
-        color: hexToRgba(activeColorHex.value),
-        font_size: Math.max(10, Math.round(fontSize.value)),
+        color: hexToRgba(toolSettings.value.text.color),
+        font_size: fs,
       });
       setSelectedOp(count - 1);
       syncUndoRedo();
@@ -585,31 +723,6 @@ function commitInlineText(save: boolean) {
     }
   }
   pendingTextPos = null;
-}
-
-function onFontSizeChange() {
-  const nextFs = Math.max(10, Math.min(240, Math.round(fontSize.value || 24)));
-  fontSize.value = nextFs;
-
-  if (textInputVisible.value) {
-    textInputStyle.value = {
-      ...textInputStyle.value,
-      fontSize: `${computeInlineCssFontSize(nextFs)}px`,
-    };
-  }
-
-  if (selectedOpIndex.value >= 0) {
-    const ops = annotationState.getOps();
-    const sel = ops[selectedOpIndex.value];
-    if (sel && sel.kind === 'text' && sel.font_size !== nextFs) {
-      annotationState.replaceAt(selectedOpIndex.value, {
-        ...sel,
-        font_size: nextFs,
-      });
-      syncUndoRedo();
-      renderScene();
-    }
-  }
 }
 
 function currentExportParams() {
@@ -799,6 +912,10 @@ function updateHoverCursor(pt: Point) {
       canvasCursor.value = 'move';
       return;
     }
+    if (activeTool.value === null) {
+      canvasCursor.value = !isHistoryAnnotate.value ? 'move' : 'default';
+      return;
+    }
     canvasCursor.value = activeTool.value === 'text' ? 'text' : 'crosshair';
     return;
   }
@@ -899,7 +1016,7 @@ function onPointerDown(e: PointerEvent) {
       return;
     }
 
-    // 3c. Direct hit on ANY existing editable annotation (rect/arrow/brush/text) -> select & immediately drag-move!
+    // 3c. Direct hit on ANY existing annotation (all 6 kinds!) -> select & immediately drag-move!
     const hitIdx = findTopmostEditableOpAt(pt, handleRadius);
     if (hitIdx >= 0) {
       setSelectedOp(hitIdx);
@@ -915,8 +1032,21 @@ function onPointerDown(e: PointerEvent) {
       return;
     }
 
-    // 3d. Empty area inside selection: deselect & start drawing with activeTool
+    // 3d. Empty area inside selection: deselect
     setSelectedOp(-1);
+
+    // Restrained default (activeTool === null): allow dragging selection box directly without drawing!
+    if (activeTool.value === null) {
+      if (!isHistoryAnnotate.value) {
+        selectionTransformHandle = 'move';
+        selectionTransformOrigin = { ...selection };
+        dragStart = pt;
+        canvas.setPointerCapture(e.pointerId);
+        canvasCursor.value = 'move';
+      }
+      renderScene();
+      return;
+    }
 
     if (activeTool.value === 'text') {
       openInlineTextEditor(pt);
@@ -927,8 +1057,7 @@ function onPointerDown(e: PointerEvent) {
     isDrawingOp = true;
     dragStart = pt;
     canvas.setPointerCapture(e.pointerId);
-    const rgba = hexToRgba(activeColorHex.value);
-    const sw = strokeWidth.value;
+    const cfg = toolSettings.value;
 
     switch (activeTool.value) {
       case 'rect':
@@ -938,9 +1067,9 @@ function onPointerDown(e: PointerEvent) {
           y: pt.y,
           width: 0,
           height: 0,
-          color: rgba,
-          stroke_width: sw,
-          filled: false,
+          color: hexToRgba(cfg.rect.color),
+          stroke_width: cfg.rect.strokeWidth,
+          filled: cfg.rect.filled,
         };
         break;
       case 'arrow':
@@ -950,30 +1079,31 @@ function onPointerDown(e: PointerEvent) {
           y1: pt.y,
           x2: pt.x,
           y2: pt.y,
-          color: rgba,
-          stroke_width: sw,
+          color: hexToRgba(cfg.arrow.color),
+          stroke_width: cfg.arrow.strokeWidth,
         };
         break;
       case 'brush':
         draftOp = {
           kind: 'brush',
           points: [[pt.x, pt.y]],
-          color: rgba,
-          stroke_width: sw,
+          color: hexToRgba(cfg.brush.color),
+          stroke_width: cfg.brush.strokeWidth,
         };
         break;
       case 'mosaic':
         draftOp =
-          maskShape.value === 'brush'
+          cfg.mosaic.shape === 'brush'
             ? {
                 kind: 'mosaic',
                 x: pt.x,
                 y: pt.y,
                 width: 0,
                 height: 0,
-                block_size: Math.max(8, sw * 3),
+                shape: 'brush',
+                block_size: cfg.mosaic.blockSize,
                 points: [[pt.x, pt.y]],
-                brush_size: maskBrushSize.value,
+                brush_size: cfg.mosaic.brushSize,
               }
             : {
                 kind: 'mosaic',
@@ -981,21 +1111,23 @@ function onPointerDown(e: PointerEvent) {
                 y: pt.y,
                 width: 0,
                 height: 0,
-                block_size: Math.max(8, sw * 3),
+                shape: cfg.mosaic.shape,
+                block_size: cfg.mosaic.blockSize,
               };
         break;
       case 'blur':
         draftOp =
-          maskShape.value === 'brush'
+          cfg.blur.shape === 'brush'
             ? {
                 kind: 'blur',
                 x: pt.x,
                 y: pt.y,
                 width: 0,
                 height: 0,
-                radius: Math.max(4, sw * 2),
+                shape: 'brush',
+                radius: cfg.blur.radius,
                 points: [[pt.x, pt.y]],
-                brush_size: maskBrushSize.value,
+                brush_size: cfg.blur.brushSize,
               }
             : {
                 kind: 'blur',
@@ -1003,7 +1135,8 @@ function onPointerDown(e: PointerEvent) {
                 y: pt.y,
                 width: 0,
                 height: 0,
-                radius: Math.max(4, sw * 2),
+                shape: cfg.blur.shape,
+                radius: cfg.blur.radius,
               };
         break;
     }
@@ -1021,7 +1154,7 @@ function appendStrokePoint(points: Array<[number, number]>, pt: Point, minDist =
 function syncMaskBrushBbox(op: Extract<AnnotationOp, { kind: 'mosaic' | 'blur' }>) {
   const pts = op.points;
   if (!pts || pts.length === 0) return;
-  const r = Math.max(4, (op.brush_size ?? 24) / 2);
+  const r = Math.max(4, (op.brush_size ?? 26) / 2);
   let minX = pts[0][0];
   let minY = pts[0][1];
   let maxX = pts[0][0];
@@ -1089,7 +1222,10 @@ function onPointerMove(e: PointerEvent) {
         appendStrokePoint(draftOp.points, pt, 2);
         syncMaskBrushBbox(draftOp);
       } else {
-        const r = normalizeRect(dragStart.x, dragStart.y, pt.x, pt.y);
+        const r =
+          draftOp.shape === 'circle'
+            ? normalizeSquareRect(dragStart.x, dragStart.y, pt.x, pt.y)
+            : normalizeRect(dragStart.x, dragStart.y, pt.x, pt.y);
         draftOp.x = r.x;
         draftOp.y = r.y;
         draftOp.width = r.width;
@@ -1159,6 +1295,9 @@ function onPointerUp(e: PointerEvent) {
 
     if (selection) {
       phase.value = isScrollMode.value ? 'scroll_ready' : 'annotate';
+      // Restrained default: start with single-row primary dock (no subbar open yet)
+      activeTool.value = null;
+      subbarOpen.value = false;
     }
     renderScene();
     return;
@@ -1210,9 +1349,7 @@ function onPointerUp(e: PointerEvent) {
               : draftOp.width >= 3 && draftOp.height >= 3;
     if (valid) {
       const count = annotationState.push(draftOp);
-      if (isEditableShape(draftOp)) {
-        setSelectedOp(count - 1);
-      }
+      setSelectedOp(count - 1);
       syncUndoRedo();
     }
     draftOp = null;
@@ -1228,14 +1365,12 @@ function onCanvasDblClick(e: MouseEvent) {
     const op = ops[i];
     if (op.kind === 'text' && hitTestOp(op, pt, getHandleRadius())) {
       setSelectedOp(i);
-      fontSize.value = Math.max(10, Math.round(op.font_size ?? 24));
-      openInlineTextEditor(
-        { x: op.x, y: op.y },
-        op.text,
-        i,
-        rgbaToCss(hexToRgba(op.color)),
-        fontSize.value,
-      );
+      const fs = Math.max(10, Math.round(op.font_size ?? 24));
+      toolSettings.value = {
+        ...toolSettings.value,
+        text: { ...toolSettings.value.text, fontSize: fs },
+      };
+      openInlineTextEditor({ x: op.x, y: op.y }, op.text, i, rgbaToCss(hexToRgba(op.color)), fs);
       return;
     }
   }
@@ -1363,10 +1498,12 @@ async function initOverlay(modeOverride?: string | null) {
   opTransformOriginal = null;
   opTransformPreview = null;
   selectedOpIndex.value = -1;
-  selectedOpKind.value = null;
   editingTextOpIndex = -1;
   hoverWindowRect = null;
   textInputVisible.value = false;
+
+  // Reload latest persisted per-tool settings
+  toolSettings.value = loadToolSettings();
 
   const nextPayload =
     (await getActiveCaptureSession()) ??
@@ -1384,7 +1521,8 @@ async function initOverlay(modeOverride?: string | null) {
 
   annotationState.clear();
   syncUndoRedo();
-  activeTool.value = 'rect';
+  activeTool.value = null;
+  subbarOpen.value = false;
 
   if (baseImage) {
     baseImage.onload = null;
@@ -1501,200 +1639,37 @@ onBeforeUnmount(() => {
     <div
       id="overlay-toolbar"
       ref="toolbarRef"
-      class="overlay-toolbar liquid-glass"
+      class="overlay-toolbar-anchor"
       :class="{ hidden: !toolbarVisible }"
       :style="toolbarStyle"
-      role="toolbar"
-      aria-label="标注与导出工具栏"
     >
-      <div class="overlay-tool-group">
-        <button
-          v-for="tool in TOOLS"
-          :key="tool.kind"
-          class="btn btn-sm btn-icon tool-btn"
-          :class="{ active: activeTool === tool.kind }"
-          :data-tool="tool.kind"
-          type="button"
-          :title="tool.label"
-          :aria-label="tool.label"
-          @click="activeTool = tool.kind"
-        >
-          <AppleIcon :name="tool.icon" :size="15" />
-        </button>
-      </div>
-
-      <template v-if="isMaskTool">
-        <span class="toolbar-sep" />
-        <div class="mask-shape-segmented" role="group" aria-label="马赛克与模糊形状">
-          <button
-            class="mask-seg-btn"
-            :class="{ active: maskShape === 'rect' }"
-            data-mask-shape="rect"
-            type="button"
-            title="矩形区域"
-            @click="maskShape = 'rect'"
-          >
-            矩形
-          </button>
-          <button
-            class="mask-seg-btn"
-            :class="{ active: maskShape === 'brush' }"
-            data-mask-shape="brush"
-            type="button"
-            title="画笔涂抹"
-            @click="maskShape = 'brush'"
-          >
-            画笔
-          </button>
-        </div>
-        <select
-          v-if="maskShape === 'brush'"
-          id="mask-brush-size-select"
-          v-model.number="maskBrushSize"
-          class="toolbar-select"
-          aria-label="涂抹画笔大小"
-          title="涂抹画笔大小"
-        >
-          <option v-for="b in MASK_BRUSH_SIZES" :key="b.size" :value="b.size">
-            {{ b.label }}
-          </option>
-        </select>
-      </template>
-
-      <span class="toolbar-sep" />
-      <div class="overlay-swatch-group">
-        <button
-          v-for="c in COLORS"
-          :key="c.hex"
-          class="color-swatch"
-          :class="{ active: activeColorHex === c.hex }"
-          :data-color="c.hex"
-          :style="{ background: c.hex }"
-          type="button"
-          :title="c.label"
-          :aria-label="c.label"
-          @click="activeColorHex = c.hex"
-        />
-      </div>
-
-      <select
-        v-if="showFontSizeControl"
-        id="font-size-select"
-        v-model.number="fontSize"
-        class="toolbar-select"
-        aria-label="字号"
-        title="文字字号"
-        @change="onFontSizeChange"
-      >
-        <option v-for="fs in fontSizeOptions" :key="fs" :value="fs">
-          {{ fs }}px
-        </option>
-      </select>
-      <select
-        v-else
-        id="stroke-width-select"
-        v-model.number="strokeWidth"
-        class="toolbar-select"
-        aria-label="线宽"
-        title="线宽"
-      >
-        <option :value="2">细</option>
-        <option :value="4">中</option>
-        <option :value="8">粗</option>
-      </select>
-
-      <span class="toolbar-sep" />
-      <div class="overlay-tool-group">
-        <button
-          id="btn-undo"
-          class="btn btn-sm btn-icon"
-          type="button"
-          title="撤销 (Ctrl+Z)"
-          aria-label="撤销"
-          :disabled="!canUndo"
-          @click="handleUndo"
-        >
-          <AppleIcon name="undo" :size="15" />
-        </button>
-        <button
-          id="btn-redo"
-          class="btn btn-sm btn-icon"
-          type="button"
-          title="重做 (Ctrl+Y)"
-          aria-label="重做"
-          :disabled="!canRedo"
-          @click="handleRedo"
-        >
-          <AppleIcon name="redo" :size="15" />
-        </button>
-        <button
-          v-if="hasSelectedOp"
-          id="btn-delete-op"
-          class="btn btn-sm btn-icon btn-danger"
-          type="button"
-          title="删除选中标注 (Delete)"
-          aria-label="删除选中标注"
-          @click="handleDeleteSelected"
-        >
-          <AppleIcon name="trash" :size="15" />
-        </button>
-      </div>
-
-      <span class="toolbar-sep" />
-      <select
-        id="export-format-select"
-        v-model="exportFormat"
-        class="toolbar-select"
-        aria-label="保存格式"
-        title="保存格式"
-      >
-        <option value="png">PNG</option>
-        <option value="jpeg">JPEG</option>
-        <option value="bmp">BMP</option>
-      </select>
-
-      <div class="overlay-action-group">
-        <button
-          id="btn-pin"
-          class="btn btn-sm"
-          type="button"
-          title="置顶贴图"
-          @click="handlePin"
-        >
-          <AppleIcon name="pin" :size="14" />
-          <span>贴图</span>
-        </button>
-        <button
-          id="btn-save"
-          class="btn btn-sm"
-          type="button"
-          title="保存图片"
-          @click="handleSave"
-        >
-          <AppleIcon name="save" :size="14" />
-          <span>保存</span>
-        </button>
-        <button
-          id="btn-copy"
-          class="btn btn-sm btn-primary"
-          type="button"
-          title="复制到剪贴板 (Enter)"
-          @click="handleCopy"
-        >
-          <AppleIcon name="copy" :size="14" />
-          <span>复制</span>
-        </button>
-        <button
-          id="btn-cancel"
-          class="btn btn-sm btn-icon btn-danger"
-          type="button"
-          title="取消 (Esc)"
-          aria-label="取消"
-          @click="handleCancel"
-        >
-          <AppleIcon name="close" :size="15" />
-        </button>
-      </div>
+      <AnnotationToolbars
+        :active-tool="activeTool"
+        :subbar-open="subbarOpen"
+        :subbar-placement="subbarPlacement"
+        :tool-settings="toolSettings"
+        :export-format="exportFormat"
+        :can-undo="canUndo"
+        :can-redo="canRedo"
+        :has-selection="hasSelectedOp"
+        :with-overlay-ids="true"
+        close-label="取消"
+        @tool-click="onToolClick"
+        @update-rect="onUpdateRect"
+        @update-arrow="onUpdateArrow"
+        @update-brush="onUpdateBrush"
+        @update-text="onUpdateText"
+        @update-mosaic="onUpdateMosaic"
+        @update-blur="onUpdateBlur"
+        @update:export-format="exportFormat = $event"
+        @undo="handleUndo"
+        @redo="handleRedo"
+        @delete-selected="handleDeleteSelected"
+        @pin="handlePin"
+        @save="handleSave"
+        @copy="handleCopy"
+        @close="handleCancel"
+      />
     </div>
 
     <div
@@ -1735,70 +1710,6 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.overlay-tool-group,
-.overlay-swatch-group,
-.overlay-action-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.overlay-swatch-group {
-  gap: 6px;
-  padding: 0 2px;
-}
-
-.mask-shape-segmented {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px;
-  border-radius: 9px;
-  background: var(--color-surface-subtle, rgba(0, 0, 0, 0.06));
-  border: 1px solid var(--color-border, rgba(0, 0, 0, 0.08));
-  gap: 2px;
-}
-
-.mask-seg-btn {
-  padding: 3px 8px;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--color-ink-secondary, #6e6e73);
-  font-size: 11px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease, transform 0.08s ease;
-}
-
-.mask-seg-btn.active {
-  background: var(--color-apple-blue-soft, rgba(0, 102, 204, 0.14));
-  color: var(--color-apple-blue, #0066cc);
-}
-
-.mask-seg-btn:active {
-  transform: scale(0.97);
-}
-
-.overlay-toolbar {
-  border-radius: 14px;
-  padding: 6px 8px;
-  gap: 6px;
-}
-
-.overlay-toolbar .btn {
-  border-radius: 9px;
-}
-
-.overlay-toolbar .btn-icon {
-  width: 30px;
-  height: 28px;
-  padding: 0;
-}
-
-.overlay-toolbar .btn:active:not(:disabled) {
-  transform: scale(0.97);
-}
-
 .selection-info-tag {
   border-radius: 9999px;
   padding: 3px 10px;
