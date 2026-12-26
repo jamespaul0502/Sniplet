@@ -10,6 +10,7 @@ import {
   hitTestOp,
   normalizeRect,
   renderAnnotations,
+  rgbaToCss,
   transformOp,
   type TransformHandle,
 } from '../lib/annotation-state';
@@ -19,6 +20,7 @@ import type {
   EditorTool,
   ExportFormat,
   IconName,
+  MaskShape,
   Point,
 } from '../types/sniplet';
 
@@ -44,7 +46,6 @@ const emit = defineEmits<{
 }>();
 
 const TOOLS: Array<{ kind: EditorTool; icon: IconName; label: string }> = [
-  { kind: 'select', icon: 'select', label: '选择与调整' },
   { kind: 'rect', icon: 'rect', label: '矩形' },
   { kind: 'arrow', icon: 'arrow', label: '箭头' },
   { kind: 'brush', icon: 'brush', label: '画笔' },
@@ -62,6 +63,14 @@ const COLORS: Array<{ hex: string; label: string }> = [
   { hex: '#ffffff', label: '白色' },
 ];
 
+const FONT_SIZES = [14, 18, 24, 32, 48, 64] as const;
+const MASK_BRUSH_SIZES = [
+  { size: 14, label: '细 (14px)' },
+  { size: 24, label: '中 (24px)' },
+  { size: 36, label: '粗 (36px)' },
+  { size: 52, label: '特粗 (52px)' },
+] as const;
+
 const stageRef = ref<HTMLDivElement | null>(null);
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 const textInputRef = ref<HTMLInputElement | null>(null);
@@ -71,10 +80,14 @@ const annotationState = new AnnotationState();
 const activeTool = ref<EditorTool>('rect');
 const activeColorHex = ref('#ef4444');
 const strokeWidth = ref(4);
+const fontSize = ref(24);
+const maskShape = ref<MaskShape>('rect');
+const maskBrushSize = ref(24);
 const exportFormat = ref<ExportFormat>(props.defaultFormat);
 const canUndo = ref(false);
 const canRedo = ref(false);
 const selectedOpIndex = ref(-1);
+const selectedOpKind = ref<AnnotationOp['kind'] | null>(null);
 const canvasCursor = ref('crosshair');
 
 const naturalWidth = ref(Math.max(1, props.imageWidth || 1));
@@ -93,6 +106,7 @@ let isDrawingOp = false;
 let draftOp: AnnotationOp | null = null;
 let dragStart: Point | null = null;
 let pendingTextPos: Point | null = null;
+let editingTextOpIndex = -1;
 let isTransformingOp = false;
 let transformHandle: TransformHandle | null = null;
 let transformOriginalOp: AnnotationOp | null = null;
@@ -101,6 +115,17 @@ let rafRenderId = 0;
 let resizeObserver: ResizeObserver | null = null;
 
 const hasSelection = computed(() => selectedOpIndex.value >= 0);
+const isMaskTool = computed(() => activeTool.value === 'mosaic' || activeTool.value === 'blur');
+const showFontSizeControl = computed(
+  () => activeTool.value === 'text' || selectedOpKind.value === 'text',
+);
+const fontSizeOptions = computed(() => {
+  const set = new Set<number>(FONT_SIZES);
+  if (Number.isFinite(fontSize.value) && fontSize.value >= 10) {
+    set.add(Math.round(fontSize.value));
+  }
+  return Array.from(set).sort((a, b) => a - b);
+});
 
 const canvasStyle = computed(() => {
   const style: Record<string, string> = {
@@ -115,6 +140,10 @@ const canvasStyle = computed(() => {
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
+}
+
+function isEditableShape(op: AnnotationOp): boolean {
+  return op.kind === 'rect' || op.kind === 'arrow' || op.kind === 'brush' || op.kind === 'text';
 }
 
 function getCanvasToCssScale(): number {
@@ -156,11 +185,34 @@ function updateCanvasFitSize() {
   displayHeight.value = Math.max(1, Math.round(imgH * scale));
 }
 
+function setSelectedOp(index: number) {
+  const ops = annotationState.getOps();
+  if (index >= 0 && index < ops.length) {
+    selectedOpIndex.value = index;
+    const op = ops[index];
+    selectedOpKind.value = op.kind;
+    if (op.kind === 'text') {
+      fontSize.value = Math.max(10, Math.round(op.font_size ?? 24));
+    }
+  } else {
+    selectedOpIndex.value = -1;
+    selectedOpKind.value = null;
+  }
+}
+
 function syncUndoRedo() {
   canUndo.value = annotationState.canUndo();
   canRedo.value = annotationState.canRedo();
-  if (selectedOpIndex.value >= annotationState.count()) {
+  const ops = annotationState.getOps();
+  if (selectedOpIndex.value >= ops.length || selectedOpIndex.value < 0) {
     selectedOpIndex.value = -1;
+    selectedOpKind.value = null;
+  } else {
+    const op = ops[selectedOpIndex.value];
+    selectedOpKind.value = op.kind;
+    if (op.kind === 'text') {
+      fontSize.value = Math.max(10, Math.round(op.font_size ?? 24));
+    }
   }
 }
 
@@ -209,56 +261,141 @@ function scheduleRender() {
   });
 }
 
-function openInlineTextEditor(pt: Point) {
+function computeInlineCssFontSize(canvasFontSize: number): number {
+  const scale = getCanvasToCssScale();
+  return Math.max(12, Math.round(canvasFontSize / Math.max(0.25, scale)));
+}
+
+function openInlineTextEditor(
+  pt: Point,
+  initialText = '',
+  editIndex = -1,
+  colorCss = activeColorHex.value,
+  canvasFs = fontSize.value,
+) {
   const canvas = canvasRef.value;
   const stage = stageRef.value;
   if (!canvas || !stage) return;
   pendingTextPos = pt;
+  editingTextOpIndex = editIndex;
   const canvasRect = canvas.getBoundingClientRect();
   const stageRect = stage.getBoundingClientRect();
   const cx = canvasRect.left - stageRect.left + pt.x * (canvasRect.width / Math.max(1, canvas.width));
   const cy = canvasRect.top - stageRect.top + pt.y * (canvasRect.height / Math.max(1, canvas.height));
-  textInputValue.value = '';
+  textInputValue.value = initialText;
   textInputStyle.value = {
     left: `${clamp(cx, 8, Math.max(8, stageRect.width - 180))}px`,
     top: `${clamp(cy, 8, Math.max(8, stageRect.height - 40))}px`,
-    color: activeColorHex.value,
+    color: colorCss,
+    fontSize: `${computeInlineCssFontSize(canvasFs)}px`,
   };
   textInputVisible.value = true;
   nextTick(() => {
     textInputRef.value?.focus();
+    if (initialText) {
+      textInputRef.value?.select();
+    }
   });
 }
 
 function commitInlineText(save: boolean) {
   if (!textInputVisible.value) return;
   const txt = textInputValue.value.trim();
+  const editIdx = editingTextOpIndex;
   textInputVisible.value = false;
+  editingTextOpIndex = -1;
+
   if (save && txt && pendingTextPos) {
-    const scale = Math.max(1, getCanvasToCssScale());
-    const count = annotationState.push({
-      kind: 'text',
-      x: pendingTextPos.x,
-      y: pendingTextPos.y,
-      text: txt,
-      color: hexToRgba(activeColorHex.value),
-      font_size: Math.max(16, Math.round(strokeWidth.value * 5 * Math.min(2, scale))),
-    });
-    selectedOpIndex.value = count - 1;
-    syncUndoRedo();
-    renderScene();
+    if (editIdx >= 0) {
+      const ops = annotationState.getOps();
+      const orig = ops[editIdx];
+      if (orig && orig.kind === 'text') {
+        annotationState.replaceAt(editIdx, {
+          ...orig,
+          text: txt,
+          font_size: Math.max(10, Math.round(fontSize.value)),
+        });
+        setSelectedOp(editIdx);
+        syncUndoRedo();
+        renderScene();
+      }
+    } else {
+      const count = annotationState.push({
+        kind: 'text',
+        x: pendingTextPos.x,
+        y: pendingTextPos.y,
+        text: txt,
+        color: hexToRgba(activeColorHex.value),
+        font_size: Math.max(10, Math.round(fontSize.value)),
+      });
+      setSelectedOp(count - 1);
+      syncUndoRedo();
+      renderScene();
+    }
   }
   pendingTextPos = null;
 }
 
-function findTopmostOpAt(pt: Point, tolerance: number): number {
+function onFontSizeChange() {
+  const nextFs = Math.max(10, Math.min(240, Math.round(fontSize.value || 24)));
+  fontSize.value = nextFs;
+
+  if (textInputVisible.value) {
+    textInputStyle.value = {
+      ...textInputStyle.value,
+      fontSize: `${computeInlineCssFontSize(nextFs)}px`,
+    };
+  }
+
+  if (selectedOpIndex.value >= 0) {
+    const ops = annotationState.getOps();
+    const sel = ops[selectedOpIndex.value];
+    if (sel && sel.kind === 'text' && sel.font_size !== nextFs) {
+      annotationState.replaceAt(selectedOpIndex.value, {
+        ...sel,
+        font_size: nextFs,
+      });
+      syncUndoRedo();
+      renderScene();
+    }
+  }
+}
+
+function findTopmostEditableOpAt(pt: Point, tolerance: number): number {
   const ops = annotationState.getOps();
   for (let i = ops.length - 1; i >= 0; i--) {
-    if (hitTestOp(ops[i], pt, tolerance)) {
+    if (isEditableShape(ops[i]) && hitTestOp(ops[i], pt, tolerance)) {
       return i;
     }
   }
   return -1;
+}
+
+function appendStrokePoint(points: Array<[number, number]>, pt: Point, minDist = 2) {
+  const last = points[points.length - 1];
+  if (!last || Math.hypot(pt.x - last[0], pt.y - last[1]) >= minDist) {
+    points.push([pt.x, pt.y]);
+  }
+}
+
+function syncMaskBrushBbox(op: Extract<AnnotationOp, { kind: 'mosaic' | 'blur' }>) {
+  const pts = op.points;
+  if (!pts || pts.length === 0) return;
+  const r = Math.max(4, (op.brush_size ?? 24) / 2);
+  let minX = pts[0][0];
+  let minY = pts[0][1];
+  let maxX = pts[0][0];
+  let maxY = pts[0][1];
+  for (let i = 1; i < pts.length; i++) {
+    if (pts[i][0] < minX) minX = pts[i][0];
+    if (pts[i][1] < minY) minY = pts[i][1];
+    if (pts[i][0] > maxX) maxX = pts[i][0];
+    if (pts[i][1] > maxY) maxY = pts[i][1];
+  }
+  op.x = Math.round(minX - r);
+  op.y = Math.round(minY - r);
+  op.width = Math.max(1, Math.round(maxX - minX + r * 2));
+  op.height = Math.max(1, Math.round(maxY - minY + r * 2));
 }
 
 function onPointerDown(e: PointerEvent) {
@@ -269,11 +406,11 @@ function onPointerDown(e: PointerEvent) {
   const handleRadius = getHandleRadius();
   const ops = annotationState.getOps();
 
-  // 1. Check handles on currently selected annotation first
+  // 1. Currently selected annotation: ANY handle OR body ('move') works immediately in ANY tool!
   if (selectedOpIndex.value >= 0 && selectedOpIndex.value < ops.length) {
     const selOp = ops[selectedOpIndex.value];
     const hitH = hitTestHandle(selOp, pt, handleRadius);
-    if (hitH && (activeTool.value === 'select' || hitH !== 'move')) {
+    if (hitH) {
       isTransformingOp = true;
       transformHandle = hitH;
       transformOriginalOp = selOp;
@@ -286,26 +423,24 @@ function onPointerDown(e: PointerEvent) {
     }
   }
 
-  // 2. Select tool: hit-test any existing annotation
-  if (activeTool.value === 'select') {
-    const hitIdx = findTopmostOpAt(pt, handleRadius);
-    selectedOpIndex.value = hitIdx;
-    if (hitIdx >= 0) {
-      const targetOp = ops[hitIdx];
-      isTransformingOp = true;
-      transformHandle = 'move';
-      transformOriginalOp = targetOp;
-      transformPreviewOp = targetOp;
-      dragStart = pt;
-      canvas.setPointerCapture(e.pointerId);
-      canvasCursor.value = 'move';
-    }
+  // 2. Direct hit on ANY existing editable annotation -> select & immediately drag-move!
+  const hitIdx = findTopmostEditableOpAt(pt, handleRadius);
+  if (hitIdx >= 0) {
+    setSelectedOp(hitIdx);
+    const targetOp = ops[hitIdx];
+    isTransformingOp = true;
+    transformHandle = 'move';
+    transformOriginalOp = targetOp;
+    transformPreviewOp = targetOp;
+    dragStart = pt;
+    canvas.setPointerCapture(e.pointerId);
+    canvasCursor.value = 'move';
     renderScene();
     return;
   }
 
-  // 3. Drawing tools
-  selectedOpIndex.value = -1;
+  // 3. Empty area: deselect & start drawing with activeTool
+  setSelectedOp(-1);
 
   if (activeTool.value === 'text') {
     openInlineTextEditor(pt);
@@ -352,24 +487,48 @@ function onPointerDown(e: PointerEvent) {
       };
       break;
     case 'mosaic':
-      draftOp = {
-        kind: 'mosaic',
-        x: pt.x,
-        y: pt.y,
-        width: 0,
-        height: 0,
-        block_size: Math.max(8, sw * 3),
-      };
+      draftOp =
+        maskShape.value === 'brush'
+          ? {
+              kind: 'mosaic',
+              x: pt.x,
+              y: pt.y,
+              width: 0,
+              height: 0,
+              block_size: Math.max(8, sw * 3),
+              points: [[pt.x, pt.y]],
+              brush_size: maskBrushSize.value,
+            }
+          : {
+              kind: 'mosaic',
+              x: pt.x,
+              y: pt.y,
+              width: 0,
+              height: 0,
+              block_size: Math.max(8, sw * 3),
+            };
       break;
     case 'blur':
-      draftOp = {
-        kind: 'blur',
-        x: pt.x,
-        y: pt.y,
-        width: 0,
-        height: 0,
-        radius: Math.max(4, sw * 2),
-      };
+      draftOp =
+        maskShape.value === 'brush'
+          ? {
+              kind: 'blur',
+              x: pt.x,
+              y: pt.y,
+              width: 0,
+              height: 0,
+              radius: Math.max(4, sw * 2),
+              points: [[pt.x, pt.y]],
+              brush_size: maskBrushSize.value,
+            }
+          : {
+              kind: 'blur',
+              x: pt.x,
+              y: pt.y,
+              width: 0,
+              height: 0,
+              radius: Math.max(4, sw * 2),
+            };
       break;
   }
   renderScene();
@@ -380,14 +539,14 @@ function updateHoverCursor(pt: Point) {
   const ops = annotationState.getOps();
   if (selectedOpIndex.value >= 0 && selectedOpIndex.value < ops.length) {
     const h = hitTestHandle(ops[selectedOpIndex.value], pt, handleRadius);
-    if (h && (activeTool.value === 'select' || h !== 'move')) {
+    if (h) {
       canvasCursor.value = getHandleCursor(h);
       return;
     }
   }
-  if (activeTool.value === 'select') {
-    const hitIdx = findTopmostOpAt(pt, handleRadius);
-    canvasCursor.value = hitIdx >= 0 ? 'move' : 'default';
+  const hitIdx = findTopmostEditableOpAt(pt, handleRadius);
+  if (hitIdx >= 0) {
+    canvasCursor.value = 'move';
     return;
   }
   canvasCursor.value = activeTool.value === 'text' ? 'text' : 'crosshair';
@@ -404,17 +563,28 @@ function onPointerMove(e: PointerEvent) {
   }
 
   if (isDrawingOp && draftOp && dragStart) {
-    if (draftOp.kind === 'rect' || draftOp.kind === 'mosaic' || draftOp.kind === 'blur') {
+    if (draftOp.kind === 'rect') {
       const r = normalizeRect(dragStart.x, dragStart.y, pt.x, pt.y);
       draftOp.x = r.x;
       draftOp.y = r.y;
       draftOp.width = r.width;
       draftOp.height = r.height;
+    } else if (draftOp.kind === 'mosaic' || draftOp.kind === 'blur') {
+      if (draftOp.points) {
+        appendStrokePoint(draftOp.points, pt, 2);
+        syncMaskBrushBbox(draftOp);
+      } else {
+        const r = normalizeRect(dragStart.x, dragStart.y, pt.x, pt.y);
+        draftOp.x = r.x;
+        draftOp.y = r.y;
+        draftOp.width = r.width;
+        draftOp.height = r.height;
+      }
     } else if (draftOp.kind === 'arrow') {
       draftOp.x2 = pt.x;
       draftOp.y2 = pt.y;
     } else if (draftOp.kind === 'brush') {
-      draftOp.points.push([pt.x, pt.y]);
+      appendStrokePoint(draftOp.points, pt, 1.5);
     }
     scheduleRender();
     return;
@@ -459,6 +629,9 @@ function onPointerUp(e: PointerEvent) {
   if (isDrawingOp && draftOp) {
     isDrawingOp = false;
     dragStart = null;
+    if ((draftOp.kind === 'mosaic' || draftOp.kind === 'blur') && draftOp.points) {
+      syncMaskBrushBbox(draftOp);
+    }
     const valid =
       draftOp.kind === 'brush'
         ? draftOp.points.length >= 1
@@ -466,27 +639,39 @@ function onPointerUp(e: PointerEvent) {
           ? Math.hypot(draftOp.x2 - draftOp.x1, draftOp.y2 - draftOp.y1) >= 4
           : draftOp.kind === 'text'
             ? draftOp.text.length > 0
-            : draftOp.width >= 3 && draftOp.height >= 3;
+            : (draftOp.kind === 'mosaic' || draftOp.kind === 'blur') && draftOp.points
+              ? draftOp.points.length >= 1
+              : draftOp.width >= 3 && draftOp.height >= 3;
     if (valid) {
       const count = annotationState.push(draftOp);
-      if (
-        draftOp.kind === 'rect' ||
-        draftOp.kind === 'arrow' ||
-        draftOp.kind === 'brush' ||
-        draftOp.kind === 'text'
-      ) {
-        selectedOpIndex.value = count - 1;
+      if (isEditableShape(draftOp)) {
+        setSelectedOp(count - 1);
       }
       syncUndoRedo();
-    } else {
-      const pt = clientToCanvasPoint(e.clientX, e.clientY);
-      const hitIdx = findTopmostOpAt(pt, getHandleRadius());
-      if (hitIdx >= 0) {
-        selectedOpIndex.value = hitIdx;
-      }
     }
     draftOp = null;
     renderScene();
+  }
+}
+
+function onCanvasDblClick(e: MouseEvent) {
+  if (!imageLoaded.value || props.busy) return;
+  const pt = clientToCanvasPoint(e.clientX, e.clientY);
+  const ops = annotationState.getOps();
+  for (let i = ops.length - 1; i >= 0; i--) {
+    const op = ops[i];
+    if (op.kind === 'text' && hitTestOp(op, pt, getHandleRadius())) {
+      setSelectedOp(i);
+      fontSize.value = Math.max(10, Math.round(op.font_size ?? 24));
+      openInlineTextEditor(
+        { x: op.x, y: op.y },
+        op.text,
+        i,
+        rgbaToCss(hexToRgba(op.color)),
+        fontSize.value,
+      );
+      return;
+    }
   }
 }
 
@@ -507,7 +692,7 @@ function handleRedo() {
 function handleDeleteSelected() {
   if (selectedOpIndex.value < 0) return;
   annotationState.removeAt(selectedOpIndex.value);
-  selectedOpIndex.value = -1;
+  setSelectedOp(-1);
   syncUndoRedo();
   renderScene();
 }
@@ -591,7 +776,9 @@ function loadImage(url: string) {
   imageLoaded.value = false;
   resetDragState();
   textInputVisible.value = false;
+  editingTextOpIndex = -1;
   selectedOpIndex.value = -1;
+  selectedOpKind.value = null;
   annotationState.clear();
   syncUndoRedo();
 
@@ -684,11 +871,12 @@ onBeforeUnmount(() => {
         @pointermove="onPointerMove"
         @pointerup="onPointerUp"
         @pointercancel="resetDragState"
+        @dblclick="onCanvasDblClick"
       />
       <input
         ref="textInputRef"
         v-model="textInputValue"
-        class="text-input-float annot-text-input"
+        class="text-input-float liquid-glass annot-text-input"
         :class="{ hidden: !textInputVisible }"
         :style="textInputStyle"
         type="text"
@@ -716,6 +904,46 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
+        <template v-if="isMaskTool">
+          <span class="toolbar-sep" />
+          <div class="mask-shape-segmented" role="group" aria-label="马赛克与模糊形状">
+            <button
+              class="mask-seg-btn"
+              :class="{ active: maskShape === 'rect' }"
+              data-mask-shape="rect"
+              type="button"
+              :disabled="busy"
+              title="矩形区域"
+              @click="maskShape = 'rect'"
+            >
+              矩形
+            </button>
+            <button
+              class="mask-seg-btn"
+              :class="{ active: maskShape === 'brush' }"
+              data-mask-shape="brush"
+              type="button"
+              :disabled="busy"
+              title="画笔涂抹"
+              @click="maskShape = 'brush'"
+            >
+              画笔
+            </button>
+          </div>
+          <select
+            v-if="maskShape === 'brush'"
+            v-model.number="maskBrushSize"
+            class="toolbar-select"
+            aria-label="涂抹画笔大小"
+            title="涂抹画笔大小"
+            :disabled="busy"
+          >
+            <option v-for="b in MASK_BRUSH_SIZES" :key="b.size" :value="b.size">
+              {{ b.label }}
+            </option>
+          </select>
+        </template>
+
         <span class="toolbar-sep" />
         <div class="annot-swatches">
           <button
@@ -734,6 +962,20 @@ onBeforeUnmount(() => {
         </div>
 
         <select
+          v-if="showFontSizeControl"
+          v-model.number="fontSize"
+          class="toolbar-select"
+          aria-label="字号"
+          title="文字字号"
+          :disabled="busy"
+          @change="onFontSizeChange"
+        >
+          <option v-for="fs in fontSizeOptions" :key="fs" :value="fs">
+            {{ fs }}px
+          </option>
+        </select>
+        <select
+          v-else
           v-model.number="strokeWidth"
           class="toolbar-select"
           aria-label="线宽"
@@ -910,6 +1152,37 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   padding: 0 2px;
+}
+
+.mask-shape-segmented {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--color-surface-subtle, rgba(0, 0, 0, 0.06));
+  border: 1px solid var(--color-border, rgba(0, 0, 0, 0.08));
+  gap: 2px;
+}
+
+.mask-seg-btn {
+  padding: 3px 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-ink-secondary, #6e6e73);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, transform 0.08s ease;
+}
+
+.mask-seg-btn.active {
+  background: var(--color-apple-blue-soft, rgba(0, 102, 204, 0.14));
+  color: var(--color-apple-blue, #0066cc);
+}
+
+.mask-seg-btn:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .annot-canvas-toolbar .btn {

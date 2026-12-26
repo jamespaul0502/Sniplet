@@ -2,8 +2,10 @@ import type {
   AnnotationOp,
   ArrowOp,
   BackendAnnotationOp,
+  BlurOp,
   ColorInput,
   MonitorInfo,
+  MosaicOp,
   Point,
   Rect,
   RgbaColor,
@@ -115,6 +117,15 @@ function normalizeRotation(angle: number | undefined): number {
   return Math.abs(a) < ROTATION_EPS ? 0 : a;
 }
 
+export function isMaskBrushOp(op: MosaicOp | BlurOp): boolean {
+  return Array.isArray(op.points) && op.points.length > 0;
+}
+
+export function getMaskBrushRadius(brushSize: number | undefined): number {
+  const size = typeof brushSize === 'number' && Number.isFinite(brushSize) ? brushSize : 20;
+  return Math.max(4, size * 0.5);
+}
+
 export function rotatePoint(pt: Point, cx: number, cy: number, angle: number): Point {
   if (!angle || Math.abs(angle) < ROTATION_EPS) {
     return { x: pt.x, y: pt.y };
@@ -148,6 +159,21 @@ function estimateTextDimensions(text: string, fontSize: number): { width: number
   };
 }
 
+function computePointsExtents(points: readonly [number, number][]) {
+  let minX = points[0][0];
+  let minY = points[0][1];
+  let maxX = points[0][0];
+  let maxY = points[0][1];
+  for (let i = 1; i < points.length; i++) {
+    const [px, py] = points[i];
+    if (px < minX) minX = px;
+    if (py < minY) minY = py;
+    if (px > maxX) maxX = px;
+    if (py > maxY) maxY = py;
+  }
+  return { minX, minY, maxX, maxY };
+}
+
 export function getOpBounds(op: AnnotationOp): OpBounds {
   switch (op.kind) {
     case 'rect': {
@@ -165,6 +191,24 @@ export function getOpBounds(op: AnnotationOp): OpBounds {
     }
     case 'mosaic':
     case 'blur': {
+      if (isMaskBrushOp(op)) {
+        const pts = op.points!;
+        const r = getMaskBrushRadius(op.brush_size);
+        const { minX, minY, maxX, maxY } = computePointsExtents(pts);
+        const x = minX - r;
+        const y = minY - r;
+        const width = maxX - minX + r * 2;
+        const height = maxY - minY + r * 2;
+        return {
+          x,
+          y,
+          width,
+          height,
+          cx: x + width / 2,
+          cy: y + height / 2,
+          rotation: 0,
+        };
+      }
       const width = Math.max(0, op.width);
       const height = Math.max(0, op.height);
       return {
@@ -197,17 +241,7 @@ export function getOpBounds(op: AnnotationOp): OpBounds {
       if (pts.length === 0) {
         return { x: 0, y: 0, width: 0, height: 0, cx: 0, cy: 0, rotation: normalizeRotation(op.rotation) };
       }
-      let minX = pts[0][0];
-      let minY = pts[0][1];
-      let maxX = pts[0][0];
-      let maxY = pts[0][1];
-      for (let i = 1; i < pts.length; i++) {
-        const [px, py] = pts[i];
-        if (px < minX) minX = px;
-        if (py < minY) minY = py;
-        if (px > maxX) maxX = px;
-        if (py > maxY) maxY = py;
-      }
+      const { minX, minY, maxX, maxY } = computePointsExtents(pts);
       const width = maxX - minX;
       const height = maxY - minY;
       return {
@@ -235,19 +269,56 @@ export function getOpBounds(op: AnnotationOp): OpBounds {
   }
 }
 
-function pointToSegmentDistance(pt: Point, ax: number, ay: number, bx: number, by: number): number {
+function pointToSegmentDistSq(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
   const vx = bx - ax;
   const vy = by - ay;
-  const wx = pt.x - ax;
-  const wy = pt.y - ay;
+  const wx = px - ax;
+  const wy = py - ay;
   const lenSq = vx * vx + vy * vy;
   if (lenSq <= 1e-9) {
-    return Math.hypot(pt.x - ax, pt.y - ay);
+    const dx = px - ax;
+    const dy = py - ay;
+    return dx * dx + dy * dy;
   }
   const t = Math.max(0, Math.min(1, (wx * vx + wy * vy) / lenSq));
-  const projX = ax + t * vx;
-  const projY = ay + t * vy;
-  return Math.hypot(pt.x - projX, pt.y - projY);
+  const dx = px - (ax + t * vx);
+  const dy = py - (ay + t * vy);
+  return dx * dx + dy * dy;
+}
+
+function pointToSegmentDistance(pt: Point, ax: number, ay: number, bx: number, by: number): number {
+  return Math.sqrt(pointToSegmentDistSq(pt.x, pt.y, ax, ay, bx, by));
+}
+
+function isPointWithinPolyline(
+  px: number,
+  py: number,
+  points: readonly [number, number][],
+  radius: number,
+): boolean {
+  const rSq = radius * radius;
+  if (points.length === 0) return false;
+  if (points.length === 1) {
+    const dx = px - points[0][0];
+    const dy = py - points[0][1];
+    return dx * dx + dy * dy <= rSq;
+  }
+  for (let i = 1; i < points.length; i++) {
+    const ax = points[i - 1][0];
+    const ay = points[i - 1][1];
+    const bx = points[i][0];
+    const by = points[i][1];
+    const minX = Math.min(ax, bx) - radius;
+    const maxX = Math.max(ax, bx) + radius;
+    if (px < minX || px > maxX) continue;
+    const minY = Math.min(ay, by) - radius;
+    const maxY = Math.max(ay, by) + radius;
+    if (py < minY || py > maxY) continue;
+    if (pointToSegmentDistSq(px, py, ax, ay, bx, by) <= rSq) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function getRotateHandleDistance(handleRadius = 8): number {
@@ -299,15 +370,26 @@ export function hitTestOp(op: AnnotationOp, pt: Point, tolerance = 8): boolean {
       const b = getOpBounds(op);
       const local = rotatePoint(pt, b.cx, b.cy, -b.rotation);
       const pad = tol + Math.max(1, op.stroke_width ?? 2) / 2;
-      return (
+      const inOuter =
         local.x >= b.x - pad &&
         local.x <= b.x + b.width + pad &&
         local.y >= b.y - pad &&
-        local.y <= b.y + b.height + pad
-      );
+        local.y <= b.y + b.height + pad;
+      if (!inOuter) return false;
+      if (op.filled) return true;
+      // For hollow rect, hit on any of the 4 stroke borders (within pad)
+      const nearHoriz =
+        Math.abs(local.y - b.y) <= pad || Math.abs(local.y - (b.y + b.height)) <= pad;
+      const nearVert =
+        Math.abs(local.x - b.x) <= pad || Math.abs(local.x - (b.x + b.width)) <= pad;
+      return nearHoriz || nearVert;
     }
     case 'mosaic':
     case 'blur': {
+      if (isMaskBrushOp(op)) {
+        const radius = getMaskBrushRadius(op.brush_size) + tol;
+        return isPointWithinPolyline(pt.x, pt.y, op.points!, radius);
+      }
       const b = getOpBounds(op);
       return (
         pt.x >= b.x - tol &&
@@ -327,32 +409,33 @@ export function hitTestOp(op: AnnotationOp, pt: Point, tolerance = 8): boolean {
       );
     }
     case 'arrow': {
-      const threshold = Math.max(tol, (op.stroke_width ?? 3) / 2 + 4);
-      return pointToSegmentDistance(pt, op.x1, op.y1, op.x2, op.y2) <= threshold;
+      const sw = Math.max(1, op.stroke_width ?? 3);
+      const threshold = Math.max(tol, sw / 2 + 4);
+      if (pointToSegmentDistance(pt, op.x1, op.y1, op.x2, op.y2) <= threshold) {
+        return true;
+      }
+      // Also allow hitting the wider arrowhead region
+      const dx = op.x2 - op.x1;
+      const dy = op.y2 - op.y1;
+      const len = Math.hypot(dx, dy);
+      if (len >= 1) {
+        const angle = Math.atan2(dy, dx);
+        const headLen = Math.max(10, Math.min(len * 0.45, sw * 4.2));
+        const headCenterX = op.x2 - Math.cos(angle) * (headLen * 0.55);
+        const headCenterY = op.y2 - Math.sin(angle) * (headLen * 0.55);
+        if (Math.hypot(pt.x - headCenterX, pt.y - headCenterY) <= Math.max(threshold, headLen * 0.55)) {
+          return true;
+        }
+      }
+      return false;
     }
     case 'brush': {
       const pts = op.points || [];
       if (pts.length === 0) return false;
       const b = getOpBounds(op);
       const local = rotatePoint(pt, b.cx, b.cy, -b.rotation);
-      const threshold = Math.max(tol, (op.stroke_width ?? 3) / 2 + 3);
-      if (pts.length === 1) {
-        return Math.hypot(local.x - pts[0][0], local.y - pts[0][1]) <= threshold;
-      }
-      for (let i = 1; i < pts.length; i++) {
-        if (
-          pointToSegmentDistance(
-            local,
-            pts[i - 1][0],
-            pts[i - 1][1],
-            pts[i][0],
-            pts[i][1],
-          ) <= threshold
-        ) {
-          return true;
-        }
-      }
-      return false;
+      const threshold = Math.max(tol, (op.stroke_width ?? 3) / 2 + 4);
+      return isPointWithinPolyline(local.x, local.y, pts, threshold);
     }
   }
 }
@@ -422,10 +505,16 @@ export function transformOp(
   if (handle === 'move') {
     switch (op.kind) {
       case 'rect':
+        op.x = Math.round(op.x + dx);
+        op.y = Math.round(op.y + dy);
+        return op;
       case 'mosaic':
       case 'blur':
         op.x = Math.round(op.x + dx);
         op.y = Math.round(op.y + dy);
+        if (isMaskBrushOp(op)) {
+          op.points = op.points!.map(([px, py]) => [px + dx, py + dy]);
+        }
         return op;
       case 'arrow':
         op.x1 = Math.round(op.x1 + dx);
@@ -504,12 +593,24 @@ export function transformOp(
 
   switch (op.kind) {
     case 'rect':
+      op.x = Math.round(newX);
+      op.y = Math.round(newY);
+      op.width = Math.round(newW);
+      op.height = Math.round(newH);
+      return op;
     case 'mosaic':
     case 'blur':
       op.x = Math.round(newX);
       op.y = Math.round(newY);
       op.width = Math.round(newW);
       op.height = Math.round(newH);
+      if (isMaskBrushOp(op)) {
+        op.points = op.points!.map(([px, py]) => {
+          const u = b.width > 1e-3 ? (px - b.x) / b.width : 0.5;
+          const v = b.height > 1e-3 ? (py - b.y) / b.height : 0.5;
+          return [newX + u * newW, newY + v * newH];
+        });
+      }
       return op;
     case 'brush': {
       op.points = op.points.map(([px, py]) => {
@@ -921,10 +1022,20 @@ function cloneOp(op: AnnotationOp): AnnotationOp {
       }
       return cloned;
     }
-    case 'mosaic':
-      return { ...op };
-    case 'blur':
-      return { ...op };
+    case 'mosaic': {
+      const cloned: MosaicOp = { ...op };
+      if (Array.isArray(op.points)) {
+        cloned.points = op.points.map((pt) => [Number(pt[0]), Number(pt[1])] as [number, number]);
+      }
+      return cloned;
+    }
+    case 'blur': {
+      const cloned: BlurOp = { ...op };
+      if (Array.isArray(op.points)) {
+        cloned.points = op.points.map((pt) => [Number(pt[0]), Number(pt[1])] as [number, number]);
+      }
+      return cloned;
+    }
   }
 }
 
@@ -999,8 +1110,8 @@ export function translateOpToCrop(
       }
       return out;
     }
-    case 'mosaic':
-      return {
+    case 'mosaic': {
+      const out: MosaicOp = {
         kind: 'mosaic',
         x: Math.round(op.x) - ox,
         y: Math.round(op.y) - oy,
@@ -1008,8 +1119,14 @@ export function translateOpToCrop(
         height: Math.max(0, Math.round(op.height)),
         block_size: Math.max(2, Math.round(op.block_size ?? 10)),
       };
-    case 'blur':
-      return {
+      if (isMaskBrushOp(op)) {
+        out.points = op.points!.map(([px, py]) => [Number(px) - ox, Number(py) - oy]);
+        out.brush_size = Math.max(8, Math.round(op.brush_size ?? 20));
+      }
+      return out;
+    }
+    case 'blur': {
+      const out: BlurOp = {
         kind: 'blur',
         x: Math.round(op.x) - ox,
         y: Math.round(op.y) - oy,
@@ -1017,6 +1134,12 @@ export function translateOpToCrop(
         height: Math.max(0, Math.round(op.height)),
         radius: Math.max(1, Math.round(op.radius ?? 6)),
       };
+      if (isMaskBrushOp(op)) {
+        out.points = op.points!.map(([px, py]) => [Number(px) - ox, Number(py) - oy]);
+        out.brush_size = Math.max(8, Math.round(op.brush_size ?? 20));
+      }
+      return out;
+    }
     default: {
       const unknownKind = (op as { kind?: string })?.kind;
       throw new Error(`Unsupported annotation kind: ${unknownKind}`);
@@ -1128,28 +1251,13 @@ export class AnnotationState {
   }
 }
 
-function applyMosaicCanvas(
-  ctx: CanvasRenderingContext2D | Canvas2DLike,
-  x: number,
-  y: number,
-  width: number,
-  height: number,
+function mosaicBufferInPlace(
+  data: Uint8ClampedArray,
+  w: number,
+  h: number,
   blockSize: number,
 ): void {
-  const cw = ctx.canvas?.width ?? 0;
-  const ch = ctx.canvas?.height ?? 0;
-  const x0 = Math.max(0, Math.floor(x));
-  const y0 = Math.max(0, Math.floor(y));
-  const x1 = Math.min(cw, Math.ceil(x + width));
-  const y1 = Math.min(ch, Math.ceil(y + height));
-  const w = x1 - x0;
-  const h = y1 - y0;
-  if (w <= 0 || h <= 0 || !ctx.getImageData || !ctx.putImageData) return;
-
-  const imgData = ctx.getImageData(x0, y0, w, h);
-  const data = imgData.data;
   const step = Math.max(2, Math.round(blockSize || 10));
-
   for (let by = 0; by < h; by += step) {
     const bh = Math.min(step, h - by);
     for (let bx = 0; bx < w; bx += step) {
@@ -1185,29 +1293,14 @@ function applyMosaicCanvas(
       }
     }
   }
-  ctx.putImageData(imgData as ImageData, x0, y0);
 }
 
-function applyBoxBlurCanvas(
-  ctx: CanvasRenderingContext2D | Canvas2DLike,
-  x: number,
-  y: number,
-  width: number,
-  height: number,
+function boxBlurBufferInPlace(
+  src: Uint8ClampedArray,
+  bw: number,
+  bh: number,
   radius: number,
 ): void {
-  const cw = ctx.canvas?.width ?? 0;
-  const ch = ctx.canvas?.height ?? 0;
-  const x0 = Math.max(0, Math.floor(x));
-  const y0 = Math.max(0, Math.floor(y));
-  const x1 = Math.min(cw, Math.ceil(x + width));
-  const y1 = Math.min(ch, Math.ceil(y + height));
-  const bw = x1 - x0;
-  const bh = y1 - y0;
-  if (bw <= 0 || bh <= 0 || !ctx.getImageData || !ctx.putImageData) return;
-
-  const imgData = ctx.getImageData(x0, y0, bw, bh);
-  const src = imgData.data;
   const tmp = new Uint8ClampedArray(src.length);
   const r = Math.max(1, Math.round(Number.isFinite(radius) && radius > 0 ? radius : 6));
   const effRx = Math.min(r, bw - 1);
@@ -1311,6 +1404,101 @@ function applyBoxBlurCanvas(
       src[outIdx + 1] = Math.round(sg / cnt);
       src[outIdx + 2] = Math.round(sb / cnt);
       src[outIdx + 3] = Math.round(sa / cnt);
+    }
+  }
+}
+
+function applyMosaicCanvas(
+  ctx: CanvasRenderingContext2D | Canvas2DLike,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  blockSize: number,
+): void {
+  const cw = ctx.canvas?.width ?? 0;
+  const ch = ctx.canvas?.height ?? 0;
+  const x0 = Math.max(0, Math.floor(x));
+  const y0 = Math.max(0, Math.floor(y));
+  const x1 = Math.min(cw, Math.ceil(x + width));
+  const y1 = Math.min(ch, Math.ceil(y + height));
+  const w = x1 - x0;
+  const h = y1 - y0;
+  if (w <= 0 || h <= 0 || !ctx.getImageData || !ctx.putImageData) return;
+
+  const imgData = ctx.getImageData(x0, y0, w, h);
+  mosaicBufferInPlace(imgData.data, w, h, blockSize);
+  ctx.putImageData(imgData as ImageData, x0, y0);
+}
+
+function applyBoxBlurCanvas(
+  ctx: CanvasRenderingContext2D | Canvas2DLike,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  radius: number,
+): void {
+  const cw = ctx.canvas?.width ?? 0;
+  const ch = ctx.canvas?.height ?? 0;
+  const x0 = Math.max(0, Math.floor(x));
+  const y0 = Math.max(0, Math.floor(y));
+  const x1 = Math.min(cw, Math.ceil(x + width));
+  const y1 = Math.min(ch, Math.ceil(y + height));
+  const bw = x1 - x0;
+  const bh = y1 - y0;
+  if (bw <= 0 || bh <= 0 || !ctx.getImageData || !ctx.putImageData) return;
+
+  const imgData = ctx.getImageData(x0, y0, bw, bh);
+  boxBlurBufferInPlace(imgData.data, bw, bh, radius);
+  ctx.putImageData(imgData as ImageData, x0, y0);
+}
+
+function applyBrushMaskCanvas(
+  ctx: CanvasRenderingContext2D | Canvas2DLike,
+  points: readonly [number, number][],
+  brushSize: number | undefined,
+  mode: 'mosaic' | 'blur',
+  param: number,
+): void {
+  const cw = ctx.canvas?.width ?? 0;
+  const ch = ctx.canvas?.height ?? 0;
+  if (cw <= 0 || ch <= 0 || points.length === 0 || !ctx.getImageData || !ctx.putImageData) {
+    return;
+  }
+
+  const rStroke = getMaskBrushRadius(brushSize);
+  const { minX, minY, maxX, maxY } = computePointsExtents(points);
+  const x0 = Math.max(0, Math.floor(minX - rStroke));
+  const y0 = Math.max(0, Math.floor(minY - rStroke));
+  const x1 = Math.min(cw, Math.ceil(maxX + rStroke));
+  const y1 = Math.min(ch, Math.ceil(maxY + rStroke));
+  const w = x1 - x0;
+  const h = y1 - y0;
+  if (w <= 0 || h <= 0) return;
+
+  const imgData = ctx.getImageData(x0, y0, w, h);
+  const orig = new Uint8ClampedArray(imgData.data);
+
+  if (mode === 'mosaic') {
+    mosaicBufferInPlace(imgData.data, w, h, param);
+  } else {
+    boxBlurBufferInPlace(imgData.data, w, h, param);
+  }
+
+  const out = imgData.data;
+  for (let py = 0; py < h; py++) {
+    const cy = y0 + py + 0.5;
+    const rowBase = py * w;
+    for (let px = 0; px < w; px++) {
+      const cx = x0 + px + 0.5;
+      if (!isPointWithinPolyline(cx, cy, points, rStroke)) {
+        const idx = (rowBase + px) * 4;
+        out[idx] = orig[idx];
+        out[idx + 1] = orig[idx + 1];
+        out[idx + 2] = orig[idx + 2];
+        out[idx + 3] = orig[idx + 3];
+      }
     }
   }
 
@@ -1482,11 +1670,19 @@ export function renderAnnotations(
         break;
       }
       case 'mosaic': {
-        applyMosaicCanvas(ctx, op.x, op.y, op.width, op.height, op.block_size ?? 10);
+        if (isMaskBrushOp(op)) {
+          applyBrushMaskCanvas(ctx, op.points!, op.brush_size, 'mosaic', op.block_size ?? 10);
+        } else {
+          applyMosaicCanvas(ctx, op.x, op.y, op.width, op.height, op.block_size ?? 10);
+        }
         break;
       }
       case 'blur': {
-        applyBoxBlurCanvas(ctx, op.x, op.y, op.width, op.height, op.radius ?? 6);
+        if (isMaskBrushOp(op)) {
+          applyBrushMaskCanvas(ctx, op.points!, op.brush_size, 'blur', op.radius ?? 6);
+        } else {
+          applyBoxBlurCanvas(ctx, op.x, op.y, op.width, op.height, op.radius ?? 6);
+        }
         break;
       }
     }

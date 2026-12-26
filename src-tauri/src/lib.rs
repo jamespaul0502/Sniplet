@@ -103,6 +103,8 @@ pub fn run() {
             commands::save_history_item,
             commands::pin_history_item,
             commands::open_history_for_annotation,
+            commands::open_history_preview_window,
+            commands::open_history_editor_window,
             commands::export_history_annotated_cmd,
             commands::delete_history_item,
             commands::open_scroll_capture_mode,

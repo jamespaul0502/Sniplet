@@ -145,6 +145,8 @@ fn all_six_annotation_tools_modify_expected_target_pixels() {
         width: 48,
         height: 48,
         block_size: 12,
+        points: Vec::new(),
+        brush_size: 0,
     };
     let mosaic_img = rasterize(&base, &[mosaic_op]);
     // Inside first 12x12 tile [80..92, 10..22], all pixels must be identical
@@ -168,6 +170,8 @@ fn all_six_annotation_tools_modify_expected_target_pixels() {
         width: 60,
         height: 60,
         radius: 6,
+        points: Vec::new(),
+        brush_size: 0,
     };
     let blur_img = rasterize(&base, &[blur_op]);
     let left_edge_before = px(&base, 179, 130)[0];
@@ -228,6 +232,8 @@ fn annotation_stack_undo_restores_exact_bytes_and_redo_reapplies() {
             width: 36,
             height: 36,
             block_size: 9,
+            points: Vec::new(),
+            brush_size: 0,
         },
         AnnotationOp::Blur {
             x: 150,
@@ -235,6 +241,8 @@ fn annotation_stack_undo_restores_exact_bytes_and_redo_reapplies() {
             width: 60,
             height: 60,
             radius: 4,
+            points: Vec::new(),
+            brush_size: 0,
         },
     ];
 
@@ -439,4 +447,89 @@ fn rotated_rect_brush_and_text_modify_expected_rotated_pixels_and_undo_restores_
     ];
     let safe = rasterize(&base, &extreme_ops);
     assert_eq!((safe.width, safe.height), (base.width, base.height));
+}
+
+#[test]
+fn brush_mode_mosaic_and_blur_modify_stroke_pixels_leave_distant_bbox_untouched_and_undo_restores() {
+    let base = build_textured_base(240, 200);
+    let mut stack = AnnotationStack::new();
+
+    // 1. Diagonal brush-mode Mosaic across [20..120, 20..120]:
+    // Bounding box covers (20..120, 20..120), including far corners (110, 30) and (30, 110).
+    let brush_mosaic = AnnotationOp::Mosaic {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        block_size: 10,
+        points: vec![(25.0, 25.0), (115.0, 115.0)],
+        brush_size: 20,
+    };
+    let mosaic_img = rasterize(&base, &[brush_mosaic.clone()]);
+    // Pixels right along the diagonal stroke (e.g. (65, 65) .. (75, 75)) must be modified
+    let mut changed_on_stroke = 0usize;
+    for d in 55..85 {
+        if px(&mosaic_img, d, d) != px(&base, d, d) {
+            changed_on_stroke += 1;
+        }
+    }
+    assert!(
+        changed_on_stroke > 10,
+        "brush-mode mosaic must modify pixels along the stroke"
+    );
+    // Distant pixels INSIDE the stroke bounding box (far from diagonal) must stay byte-identical
+    assert_eq!(px(&mosaic_img, 110, 30), px(&base, 110, 30));
+    assert_eq!(px(&mosaic_img, 30, 110), px(&base, 30, 110));
+
+    // 2. Vertical brush-mode Blur along high-contrast split at x=180, y in [105..155]
+    // Distant pixel inside a diagonal/wide bbox stays untouched.
+    let brush_blur = AnnotationOp::Blur {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        radius: 6,
+        points: vec![(179.0, 108.0), (179.0, 148.0), (205.0, 148.0)],
+        brush_size: 18,
+    };
+    let blur_img = rasterize(&base, &[brush_blur.clone()]);
+    let left_before = px(&base, 179, 128)[0];
+    let right_before = px(&base, 180, 128)[0];
+    let left_after = px(&blur_img, 179, 128)[0];
+    let right_after = px(&blur_img, 180, 128)[0];
+    assert!(
+        left_after < left_before && right_after > right_before,
+        "brush-mode blur must smooth high-contrast edge along stroke: before=({left_before},{right_before}) after=({left_after},{right_after})"
+    );
+    // Inside the L-stroke bounding box [170..215, 100..158], upper-right corner (206, 108) is far
+    // from both segments and must remain untouched
+    assert_eq!(px(&blur_img, 206, 108), px(&base, 206, 108));
+
+    // 3. Undo/redo restores exact base bytes
+    stack.push(brush_mosaic);
+    stack.push(brush_blur);
+    let combined = rasterize(&base, stack.ops());
+    assert_ne!(combined.pixels, base.pixels);
+    while stack.undo().is_some() {}
+    assert_eq!(rasterize(&base, stack.ops()).pixels, base.pixels);
+
+    // 4. Backward-compatible serde deserialization without `points` / `brush_size`
+    let legacy_mosaic = r#"{"kind":"mosaic","x":10,"y":10,"width":20,"height":20,"block_size":8}"#;
+    let parsed_m: AnnotationOp = serde_json::from_str(legacy_mosaic).expect("legacy mosaic JSON");
+    match parsed_m {
+        AnnotationOp::Mosaic { points, brush_size, .. } => {
+            assert!(points.is_empty());
+            assert_eq!(brush_size, 0);
+        }
+        other => panic!("unexpected op: {other:?}"),
+    }
+    let legacy_blur = r#"{"kind":"blur","x":10,"y":10,"width":20,"height":20,"radius":5}"#;
+    let parsed_b: AnnotationOp = serde_json::from_str(legacy_blur).expect("legacy blur JSON");
+    match parsed_b {
+        AnnotationOp::Blur { points, brush_size, .. } => {
+            assert!(points.is_empty());
+            assert_eq!(brush_size, 0);
+        }
+        other => panic!("unexpected op: {other:?}"),
+    }
 }

@@ -358,8 +358,80 @@ fn hide_overlay_if_open(app: &AppHandle) -> bool {
     false
 }
 
+fn position_overlay_on_monitor(
+    window: &tauri::WebviewWindow,
+    bounds: RectI32,
+    show_and_activate: bool,
+) -> Result<(), SnipletError> {
+    let w = bounds.width.max(1);
+    let h = bounds.height.max(1);
+
+    set_dwm_transitions_disabled(window, true);
+    let _ = window.unminimize();
+
+    if let Ok(hwnd_raw) = window.hwnd() {
+        let hwnd = HWND(hwnd_raw.0 as *mut c_void);
+        unsafe {
+            // Pass 1: Move origin onto target monitor while keeping size so any WM_DPICHANGED
+            // for cross-DPI monitor transitions settles while hidden.
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                bounds.x,
+                bounds.y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        let _ = window.set_position(Position::Physical(PhysicalPosition::new(
+            bounds.x, bounds.y,
+        )));
+        let _ = window.set_size(Size::Physical(PhysicalSize::new(w, h)));
+        unsafe {
+            // Pass 2: Enforce exact physical bounds on the target monitor after DPI settles.
+            let flags = if show_and_activate {
+                SWP_SHOWWINDOW
+            } else {
+                SWP_NOACTIVATE
+            };
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                bounds.x,
+                bounds.y,
+                w as i32,
+                h as i32,
+                flags,
+            );
+        }
+        if show_and_activate {
+            let _ = window.show();
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            let _ = window.set_focus();
+        }
+    } else {
+        window.set_position(Position::Physical(PhysicalPosition::new(
+            bounds.x, bounds.y,
+        )))?;
+        window.set_size(Size::Physical(PhysicalSize::new(w, h)))?;
+        if show_and_activate {
+            window.show()?;
+            let _ = window.set_focus();
+        }
+    }
+    Ok(())
+}
+
 fn show_overlay_if_open(app: &AppHandle) {
     if let Some(overlay) = app.get_webview_window("overlay") {
+        let bounds = *app.state::<AppState>().overlay_bounds.lock();
+        if let Some(b) = bounds {
+            let _ = position_overlay_on_monitor(&overlay, b, true);
+            return;
+        }
         set_dwm_transitions_disabled(&overlay, true);
         if let Ok(hwnd) = overlay.hwnd() {
             unsafe {
@@ -411,21 +483,7 @@ pub fn open_overlay_window(
         }
         let is_ready = app.state::<AppState>().overlay_ready.load(Ordering::SeqCst);
 
-        window.set_position(Position::Physical(PhysicalPosition::new(bounds.x, bounds.y)))?;
-        window.set_size(Size::Physical(PhysicalSize::new(width, height)))?;
-        if let Ok(hwnd) = window.hwnd() {
-            unsafe {
-                let _ = SetWindowPos(
-                    HWND(hwnd.0 as *mut c_void),
-                    Some(HWND_TOPMOST),
-                    bounds.x,
-                    bounds.y,
-                    width as i32,
-                    height as i32,
-                    SWP_NOACTIVATE,
-                );
-            }
-        }
+        position_overlay_on_monitor(&window, clamped_bounds, false)?;
 
         if is_ready {
             app.emit_to(
@@ -453,22 +511,7 @@ pub fn open_overlay_window(
         .resizable(false)
         .build()?;
 
-    set_dwm_transitions_disabled(&window, true);
-    window.set_position(Position::Physical(PhysicalPosition::new(bounds.x, bounds.y)))?;
-    window.set_size(Size::Physical(PhysicalSize::new(width, height)))?;
-    if let Ok(hwnd) = window.hwnd() {
-        unsafe {
-            let _ = SetWindowPos(
-                HWND(hwnd.0 as *mut c_void),
-                Some(HWND_TOPMOST),
-                bounds.x,
-                bounds.y,
-                width as i32,
-                height as i32,
-                SWP_NOACTIVATE,
-            );
-        }
-    }
+    position_overlay_on_monitor(&window, clamped_bounds, false)?;
     Ok(())
 }
 
@@ -685,6 +728,38 @@ pub fn open_scroll_hud(app: &AppHandle, region: Option<RectI32>) -> Result<(), S
     Ok(())
 }
 
+fn select_capture_monitor(
+    monitors: &[MonitorInfo],
+    cursor_pos: Option<[i32; 2]>,
+) -> Option<MonitorInfo> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let idx = cursor_pos
+        .and_then(|pt| capture::monitor_index_for_point(monitors, pt))
+        .or_else(|| monitors.iter().position(|m| m.is_primary))
+        .unwrap_or(0);
+    monitors.get(idx).copied()
+}
+
+fn rects_intersect(a: RectI32, b: RectI32) -> bool {
+    if a.width == 0 || a.height == 0 || b.width == 0 || b.height == 0 {
+        return false;
+    }
+    let ax1 = a.x as i64 + a.width as i64;
+    let ay1 = a.y as i64 + a.height as i64;
+    let bx1 = b.x as i64 + b.width as i64;
+    let by1 = b.y as i64 + b.height as i64;
+    (a.x as i64) < bx1 && ax1 > (b.x as i64) && (a.y as i64) < by1 && ay1 > (b.y as i64)
+}
+
+fn filter_windows_for_bounds(windows: Vec<WindowInfo>, bounds: RectI32) -> Vec<WindowInfo> {
+    windows
+        .into_iter()
+        .filter(|w| rects_intersect(w.rect, bounds))
+        .collect()
+}
+
 fn create_capture_session_raw(
     app: &AppHandle,
     state: &AppState,
@@ -723,27 +798,22 @@ fn create_capture_session_raw(
 
     let monitors = capture::enumerate_monitors();
     let cursor_pos = capture::current_cursor_pos();
-    let cursor_monitor_index = cursor_pos
-        .and_then(|pt| capture::monitor_index_for_point(&monitors, pt))
-        .or_else(|| monitors.iter().position(|m| m.is_primary))
-        .or_else(|| if !monitors.is_empty() { Some(0) } else { None });
+    let target_monitor = select_capture_monitor(&monitors, cursor_pos);
 
-    let capture_result = match mode {
-        CaptureSourceKind::Fullscreen => {
-            let target_mon = cursor_monitor_index.and_then(|idx| monitors.get(idx).copied());
-            if let Some(mon) = target_mon {
-                match capture::capture_monitor(&mon) {
-                    Ok((bounds, img)) => Ok((bounds, img, vec![mon], Some(0))),
-                    Err(_) => capture::capture_fullscreen()
-                        .map(|(bounds, img)| (bounds, img, monitors.clone(), cursor_monitor_index)),
-                }
-            } else {
+    let capture_result = if let Some(mon) = target_monitor {
+        match capture::capture_monitor(&mon) {
+            Ok((bounds, img)) => Ok((bounds, img, vec![mon], Some(0))),
+            Err(_) => {
+                let fallback_idx = cursor_pos
+                    .and_then(|pt| capture::monitor_index_for_point(&monitors, pt))
+                    .or_else(|| monitors.iter().position(|m| m.is_primary))
+                    .or(Some(0));
                 capture::capture_fullscreen()
-                    .map(|(bounds, img)| (bounds, img, monitors.clone(), cursor_monitor_index))
+                    .map(|(bounds, img)| (bounds, img, monitors.clone(), fallback_idx))
             }
         }
-        _ => capture::capture_fullscreen()
-            .map(|(bounds, img)| (bounds, img, monitors.clone(), cursor_monitor_index)),
+    } else {
+        capture::capture_fullscreen().map(|(bounds, img)| (bounds, img, monitors.clone(), None))
     };
 
     if let Some(main_win) = hidden_main_win {
@@ -753,7 +823,10 @@ fn create_capture_session_raw(
     let (virtual_bounds, image, session_monitors, session_cursor_monitor_index) = capture_result?;
     let windows = match mode {
         CaptureSourceKind::Region | CaptureSourceKind::Window | CaptureSourceKind::Scroll => {
-            capture::enumerate_windows(Some(std::process::id()))
+            filter_windows_for_bounds(
+                capture::enumerate_windows(Some(std::process::id())),
+                virtual_bounds,
+            )
         }
         CaptureSourceKind::Fullscreen => Vec::new(),
     };
@@ -844,7 +917,12 @@ fn render_session_image(
     Ok((rasterized, source, virtual_bounds))
 }
 
+fn emit_history_updated(app: &AppHandle) {
+    let _ = app.emit("sniplet://history-updated", ());
+}
+
 fn record_session_once(
+    app: &AppHandle,
     state: &AppState,
     session_id: &str,
     img: &RgbaImageData,
@@ -865,6 +943,7 @@ fn record_session_once(
     };
     if should_record {
         state.history.record(img, source)?;
+        emit_history_updated(app);
     }
     Ok(())
 }
@@ -1145,7 +1224,7 @@ pub async fn save_image_dialog_or_path(
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<(), SnipletError> {
         save_image_with_quality(&img, &target_path, fmt, cfg.jpeg_quality)?;
-        record_session_once(&state_clone, &session_id, &img, source)?;
+        record_session_once(&app_clone, &state_clone, &session_id, &img, source)?;
         let _ = hide_overlay_if_open(&app_clone);
         *state_clone.active_session.lock() = None;
         Ok(())
@@ -1167,7 +1246,7 @@ pub async fn copy_annotated_to_clipboard(
     tauri::async_runtime::spawn_blocking(move || {
         let (img, source, _) = render_session_image(&state, &session_id, crop_rect, &ops)?;
         capture::copy_image_to_clipboard(&img)?;
-        record_session_once(&state, &session_id, &img, source)?;
+        record_session_once(&app, &state, &session_id, &img, source)?;
         let _ = hide_overlay_if_open(&app);
         *state.active_session.lock() = None;
         Ok(())
@@ -1222,7 +1301,7 @@ pub async fn pin_annotated_image(
             bounds,
             default_opacity,
         )?;
-        record_session_once(&state, &session_id, &img, source)?;
+        record_session_once(&app, &state, &session_id, &img, source)?;
         let _ = hide_overlay_if_open(&app);
         *state.active_session.lock() = None;
         Ok(info)
@@ -1480,31 +1559,33 @@ pub async fn export_scroll_result(
     })
     .await??;
 
-    let record_scroll_once = |st: &AppState, image: &RgbaImageData| -> Result<(), SnipletError> {
-        let should_record = {
-            let mut guard = st.last_stitched.lock();
-            if let Some(ref mut r) = *guard {
-                if !r.recorded {
-                    r.recorded = true;
-                    true
+    let record_scroll_once =
+        |app_h: &AppHandle, st: &AppState, image: &RgbaImageData| -> Result<(), SnipletError> {
+            let should_record = {
+                let mut guard = st.last_stitched.lock();
+                if let Some(ref mut r) = *guard {
+                    if !r.recorded {
+                        r.recorded = true;
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
-            } else {
-                false
+            };
+            if should_record {
+                st.history.record(image, CaptureSourceKind::Scroll)?;
+                emit_history_updated(app_h);
             }
+            Ok(())
         };
-        if should_record {
-            st.history.record(image, CaptureSourceKind::Scroll)?;
-        }
-        Ok(())
-    };
 
     match action.as_str() {
         "copy" => {
             tauri::async_runtime::spawn_blocking(move || {
                 capture::copy_image_to_clipboard(&img)?;
-                record_scroll_once(&state_clone, &img)?;
+                record_scroll_once(&app, &state_clone, &img)?;
                 Ok(None)
             })
             .await?
@@ -1531,7 +1612,7 @@ pub async fn export_scroll_result(
             let saved_str = target_path.to_string_lossy().into_owned();
             tauri::async_runtime::spawn_blocking(move || {
                 save_image_with_quality(&img, &target_path, fmt, cfg.jpeg_quality)?;
-                record_scroll_once(&state_clone, &img)?;
+                record_scroll_once(&app, &state_clone, &img)?;
                 Ok(Some(saved_str))
             })
             .await?
@@ -1556,7 +1637,7 @@ pub async fn export_scroll_result(
                     bounds,
                     cfg.pin_default_opacity,
                 )?;
-                record_scroll_once(&state_clone, &img)?;
+                record_scroll_once(&app, &state_clone, &img)?;
                 Ok(Some(info.pin_id))
             })
             .await?
@@ -1754,13 +1835,289 @@ pub async fn open_history_for_annotation(
     .await?
 }
 
+fn active_monitor_for_app(app: &AppHandle) -> MonitorInfo {
+    let monitors = capture::enumerate_monitors();
+    if let Some(pt) = capture::current_cursor_pos() {
+        if let Some(idx) = capture::monitor_index_for_point(&monitors, pt) {
+            if let Some(mon) = monitors.get(idx).copied() {
+                return mon;
+            }
+        }
+    }
+    if let Some(main_win) = app.get_webview_window("main") {
+        if let (Ok(pos), Ok(size)) = (main_win.outer_position(), main_win.outer_size()) {
+            let main_rect = RectI32 {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+            };
+            if let Some(mon) = capture::monitor_for_rect(main_rect) {
+                return mon;
+            }
+        }
+    }
+    monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .copied()
+        .or_else(|| monitors.first().copied())
+        .unwrap_or(MonitorInfo {
+            rect: RectI32 {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            work_area: RectI32 {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1040,
+            },
+            scale_factor: 1.0,
+            is_primary: true,
+        })
+}
+
+fn compute_independent_window_bounds(
+    img_w: u32,
+    img_h: u32,
+    chrome_logical_w: f64,
+    chrome_logical_h: f64,
+    min_logical_w: f64,
+    min_logical_h: f64,
+    max_work_ratio: f64,
+    work_area: RectI32,
+    scale_factor: f64,
+) -> RectI32 {
+    let scale = scale_factor.clamp(0.75, 4.0);
+    let safe_work_w = work_area.width.max(320) as f64;
+    let safe_work_h = work_area.height.max(240) as f64;
+
+    let max_w = (safe_work_w * max_work_ratio)
+        .round()
+        .max(320.0)
+        .min(safe_work_w);
+    let max_h = (safe_work_h * max_work_ratio)
+        .round()
+        .max(240.0)
+        .min(safe_work_h);
+
+    let min_w = (min_logical_w * scale).round().min(max_w);
+    let min_h = (min_logical_h * scale).round().min(max_h);
+
+    let chrome_w = (chrome_logical_w * scale).round();
+    let chrome_h = (chrome_logical_h * scale).round();
+
+    let desired_w = (img_w.max(1) as f64) + chrome_w;
+    let desired_h = (img_h.max(1) as f64) + chrome_h;
+
+    let avail_img_w = (max_w - chrome_w).max(120.0);
+    let avail_img_h = (max_h - chrome_h).max(120.0);
+    let fit_scale = (avail_img_w / (img_w.max(1) as f64))
+        .min(avail_img_h / (img_h.max(1) as f64))
+        .min(1.0);
+
+    let (fitted_w, fitted_h) = if desired_w > max_w || desired_h > max_h {
+        (
+            ((img_w.max(1) as f64) * fit_scale + chrome_w).round(),
+            ((img_h.max(1) as f64) * fit_scale + chrome_h).round(),
+        )
+    } else {
+        (desired_w.round(), desired_h.round())
+    };
+
+    let width = fitted_w.clamp(min_w, max_w).round() as u32;
+    let height = fitted_h.clamp(min_h, max_h).round() as u32;
+
+    let x = work_area.x + ((work_area.width as i32 - width as i32) / 2).max(0);
+    let y = work_area.y + ((work_area.height as i32 - height as i32) / 2).max(0);
+
+    RectI32 {
+        x,
+        y,
+        width: width.max(1),
+        height: height.max(1),
+    }
+}
+
+fn validate_history_entry_dimensions(
+    state: &AppState,
+    id: &str,
+) -> Result<(u32, u32), SnipletError> {
+    if let Some(meta) = state.history.list().into_iter().find(|e| e.id == id) {
+        if meta.width > 0 && meta.height > 0 && Path::new(&meta.file_path).exists() {
+            return Ok((meta.width, meta.height));
+        }
+    }
+    let img = state.history.get_image(id)?;
+    Ok((img.width, img.height))
+}
+
+struct IndependentWindowSpec<'a> {
+    label: &'a str,
+    title: &'a str,
+    url: String,
+    reload_event: &'a str,
+    chrome_logical_w: f64,
+    chrome_logical_h: f64,
+    min_logical_w: f64,
+    min_logical_h: f64,
+    min_inner_w: f64,
+    min_inner_h: f64,
+    max_work_ratio: f64,
+}
+
+fn open_or_focus_history_window(
+    app: &AppHandle,
+    state: &AppState,
+    id: &str,
+    spec: IndependentWindowSpec<'_>,
+) -> Result<(), SnipletError> {
+    capture::ensure_per_monitor_v2_dpi();
+    let (img_w, img_h) = validate_history_entry_dimensions(state, id)?;
+
+    if let Some(window) = app.get_webview_window(spec.label) {
+        apply_win11_rounded_corners(&window);
+        let _ = window.unminimize();
+        let _ = window.show();
+        if let Ok(hwnd) = window.hwnd() {
+            unsafe {
+                let _ = SetForegroundWindow(HWND(hwnd.0 as *mut c_void));
+            }
+        }
+        let _ = window.set_focus();
+        app.emit_to(
+            spec.label,
+            spec.reload_event,
+            serde_json::json!({ "id": id }),
+        )?;
+        return Ok(());
+    }
+
+    let monitor = active_monitor_for_app(app);
+    let work = if monitor.work_area.width > 0 && monitor.work_area.height > 0 {
+        monitor.work_area
+    } else {
+        monitor.rect
+    };
+    let scale = monitor.scale_factor.clamp(0.75, 4.0);
+    let bounds = compute_independent_window_bounds(
+        img_w,
+        img_h,
+        spec.chrome_logical_w,
+        spec.chrome_logical_h,
+        spec.min_logical_w,
+        spec.min_logical_h,
+        spec.max_work_ratio,
+        work,
+        scale,
+    );
+
+    let logical_w = (bounds.width as f64 / scale).max(spec.min_inner_w);
+    let logical_h = (bounds.height as f64 / scale).max(spec.min_inner_h);
+
+    let window = WebviewWindowBuilder::new(app, spec.label, WebviewUrl::App(spec.url.into()))
+        .title(spec.title)
+        .decorations(false)
+        .resizable(true)
+        .inner_size(logical_w, logical_h)
+        .min_inner_size(spec.min_inner_w, spec.min_inner_h)
+        .center()
+        .visible(true)
+        .build()?;
+
+    apply_win11_rounded_corners(&window);
+    let _ = window.set_size(Size::Physical(PhysicalSize::new(
+        bounds.width,
+        bounds.height,
+    )));
+    let _ = window.set_position(Position::Physical(PhysicalPosition::new(
+        bounds.x, bounds.y,
+    )));
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe {
+            let _ = SetForegroundWindow(HWND(hwnd.0 as *mut c_void));
+        }
+    }
+    let _ = window.set_focus();
+    Ok(())
+}
+
 #[tauri::command]
-pub async fn delete_history_item(
+pub async fn open_history_preview_window(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), SnipletError> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || state.history.delete(&id)).await?
+    tauri::async_runtime::spawn_blocking(move || {
+        open_or_focus_history_window(
+            &app,
+            &state,
+            &id,
+            IndependentWindowSpec {
+                label: "history-preview",
+                title: "Sniplet 预览",
+                url: format!("preview.html?id={id}"),
+                reload_event: "sniplet://history-preview-load",
+                chrome_logical_w: 48.0,
+                chrome_logical_h: 100.0,
+                min_logical_w: 640.0,
+                min_logical_h: 480.0,
+                min_inner_w: 560.0,
+                min_inner_h: 420.0,
+                max_work_ratio: 0.82,
+            },
+        )
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn open_history_editor_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), SnipletError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        open_or_focus_history_window(
+            &app,
+            &state,
+            &id,
+            IndependentWindowSpec {
+                label: "history-editor",
+                title: "Sniplet 标注编辑",
+                url: format!("editor.html?id={id}"),
+                reload_event: "sniplet://history-editor-load",
+                chrome_logical_w: 64.0,
+                chrome_logical_h: 140.0,
+                min_logical_w: 720.0,
+                min_logical_h: 520.0,
+                min_inner_w: 720.0,
+                min_inner_h: 520.0,
+                max_work_ratio: 0.86,
+            },
+        )
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn delete_history_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), SnipletError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.history.delete(&id)?;
+        emit_history_updated(&app);
+        Ok(())
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -1823,6 +2180,7 @@ pub async fn export_history_annotated_cmd(
             tauri::async_runtime::spawn_blocking(move || {
                 capture::copy_image_to_clipboard(&annotated)?;
                 state_clone.history.record(&annotated, source)?;
+                emit_history_updated(&app);
                 Ok(None)
             })
             .await?
@@ -1850,6 +2208,7 @@ pub async fn export_history_annotated_cmd(
             tauri::async_runtime::spawn_blocking(move || {
                 save_image_with_quality(&annotated, &target_path, fmt, cfg.jpeg_quality)?;
                 state_clone.history.record(&annotated, source)?;
+                emit_history_updated(&app);
                 Ok(Some(saved_str))
             })
             .await?
@@ -1879,6 +2238,7 @@ pub async fn export_history_annotated_cmd(
                     cfg.pin_default_opacity,
                 )?;
                 state_clone.history.record(&annotated, source)?;
+                emit_history_updated(&app);
                 Ok(Some(info.pin_id))
             })
             .await?
@@ -1898,46 +2258,32 @@ pub async fn show_overlay_ready_cmd(app: AppHandle) -> Result<(), SnipletError> 
     }
     let bounds = *state.overlay_bounds.lock();
     if let Some(window) = app.get_webview_window("overlay") {
-        set_dwm_transitions_disabled(&window, true);
-        let _ = window.unminimize();
         if let Some(b) = bounds {
-            let w = b.width.max(1);
-            let h = b.height.max(1);
-            let _ = window.set_position(Position::Physical(PhysicalPosition::new(b.x, b.y)));
-            let _ = window.set_size(Size::Physical(PhysicalSize::new(w, h)));
+            position_overlay_on_monitor(&window, b, true)?;
+        } else {
+            set_dwm_transitions_disabled(&window, true);
+            let _ = window.unminimize();
             if let Ok(hwnd) = window.hwnd() {
                 unsafe {
                     let _ = SetWindowPos(
                         HWND(hwnd.0 as *mut c_void),
                         Some(HWND_TOPMOST),
-                        b.x,
-                        b.y,
-                        w as i32,
-                        h as i32,
-                        SWP_SHOWWINDOW,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
                     );
                 }
             }
-        } else if let Ok(hwnd) = window.hwnd() {
-            unsafe {
-                let _ = SetWindowPos(
-                    HWND(hwnd.0 as *mut c_void),
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                );
+            let _ = window.show();
+            if let Ok(hwnd) = window.hwnd() {
+                unsafe {
+                    let _ = SetForegroundWindow(HWND(hwnd.0 as *mut c_void));
+                }
             }
+            let _ = window.set_focus();
         }
-        let _ = window.show();
-        if let Ok(hwnd) = window.hwnd() {
-            unsafe {
-                let _ = SetForegroundWindow(HWND(hwnd.0 as *mut c_void));
-            }
-        }
-        let _ = window.set_focus();
     }
     Ok(())
 }
@@ -2100,5 +2446,127 @@ mod tests {
         assert!(hud.y >= work.y + 18);
         assert!(hud.x + hud.width as i32 <= work.x + work.width as i32 - 18);
         assert!(hud.y + hud.height as i32 <= work.y + work.height as i32 - 18);
+    }
+
+    #[test]
+    fn independent_window_bounds_fits_large_and_small_images_centered_on_secondary_monitor() {
+        let work = RectI32 {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        // Large 4K screenshot clamped within 82% of secondary monitor work area
+        let preview = compute_independent_window_bounds(
+            3840, 2160, 48.0, 100.0, 640.0, 480.0, 0.82, work, 1.0,
+        );
+        assert!(preview.width <= (1920.0_f64 * 0.82).round() as u32);
+        assert!(preview.height <= (1040.0_f64 * 0.82).round() as u32);
+        assert!(preview.x >= work.x);
+        assert!(preview.y >= work.y);
+        assert!(preview.x + preview.width as i32 <= work.x + work.width as i32);
+        assert!(preview.y + preview.height as i32 <= work.y + work.height as i32);
+
+        // Small image respects minimum logical size * DPI scale for editor
+        let editor = compute_independent_window_bounds(
+            200, 150, 64.0, 140.0, 720.0, 520.0, 0.86, work, 1.5,
+        );
+        assert_eq!(editor.width, 1080);
+        assert_eq!(editor.height, 780);
+        assert!(editor.x >= work.x);
+        assert!(editor.y >= work.y);
+    }
+
+    #[test]
+    fn select_capture_monitor_picks_secondary_monitor_and_filters_windows() {
+        let primary = MonitorInfo {
+            rect: RectI32 {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            work_area: RectI32 {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1400,
+            },
+            scale_factor: 1.5,
+            is_primary: true,
+        };
+        let secondary = MonitorInfo {
+            rect: RectI32 {
+                x: 2560,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            work_area: RectI32 {
+                x: 2560,
+                y: 0,
+                width: 1920,
+                height: 1040,
+            },
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        let monitors = [primary, secondary];
+
+        // Cursor on secondary monitor -> selects secondary monitor
+        let chosen = select_capture_monitor(&monitors, Some([3000, 500])).unwrap();
+        assert_eq!(chosen.rect, secondary.rect);
+        assert!(!chosen.is_primary);
+
+        // Cursor on primary monitor -> selects primary monitor
+        let chosen_primary = select_capture_monitor(&monitors, Some([500, 500])).unwrap();
+        assert_eq!(chosen_primary.rect, primary.rect);
+
+        // No cursor position -> falls back to primary
+        let fallback = select_capture_monitor(&monitors, None).unwrap();
+        assert_eq!(fallback.rect, primary.rect);
+
+        // Window filtering keeps only windows intersecting the target secondary monitor
+        let wins = vec![
+            WindowInfo {
+                hwnd: 1,
+                title: "Primary Only".into(),
+                rect: RectI32 {
+                    x: 100,
+                    y: 100,
+                    width: 800,
+                    height: 600,
+                },
+                z_order: 0,
+                pid: 10,
+            },
+            WindowInfo {
+                hwnd: 2,
+                title: "Secondary Window".into(),
+                rect: RectI32 {
+                    x: 2700,
+                    y: 120,
+                    width: 900,
+                    height: 700,
+                },
+                z_order: 1,
+                pid: 20,
+            },
+            WindowInfo {
+                hwnd: 3,
+                title: "Spanning Window".into(),
+                rect: RectI32 {
+                    x: 2400,
+                    y: 200,
+                    width: 500,
+                    height: 400,
+                },
+                z_order: 2,
+                pid: 30,
+            },
+        ];
+        let filtered = filter_windows_for_bounds(wins, secondary.rect);
+        let hwnds: Vec<isize> = filtered.iter().map(|w| w.hwnd).collect();
+        assert_eq!(hwnds, vec![2, 3]);
     }
 }

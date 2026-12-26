@@ -223,6 +223,12 @@ export const pinHistoryItem = (id: string) =>
 export const openHistoryForAnnotation = (id: string) =>
   invokeCommand<CaptureSessionPayload>('open_history_for_annotation', { id });
 
+export const openHistoryPreviewWindow = (id: string) =>
+  invokeCommand<void>('open_history_preview_window', { id });
+
+export const openHistoryEditorWindow = (id: string) =>
+  invokeCommand<void>('open_history_editor_window', { id });
+
 export const exportHistoryAnnotated = (
   id: string,
   ops: BackendAnnotationOp[],

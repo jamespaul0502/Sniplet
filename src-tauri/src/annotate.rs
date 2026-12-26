@@ -1115,7 +1115,101 @@ fn draw_text(
     }
 }
 
-fn draw_mosaic(
+fn build_stroke_mask(
+    img_w: u32,
+    img_h: u32,
+    points: &[(f32, f32)],
+    brush_size: u32,
+) -> Option<(i32, i32, i32, i32, Vec<bool>)> {
+    if points.is_empty() || img_w == 0 || img_h == 0 {
+        return None;
+    }
+
+    let max_bs = img_w.max(img_h).max(8).saturating_mul(2);
+    let radius_stroke = (brush_size.clamp(8, max_bs) as f64) * 0.5;
+    let margin = radius_stroke + 1.0;
+
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut finite_count = 0usize;
+    for &(px, py) in points {
+        let fx = px as f64;
+        let fy = py as f64;
+        if fx.is_finite() && fy.is_finite() {
+            min_x = min_x.min(fx);
+            min_y = min_y.min(fy);
+            max_x = max_x.max(fx);
+            max_y = max_y.max(fy);
+            finite_count += 1;
+        }
+    }
+    if finite_count == 0 {
+        return None;
+    }
+
+    let cx0 = (min_x - margin).floor().max(0.0).min(img_w as f64) as i32;
+    let cy0 = (min_y - margin).floor().max(0.0).min(img_h as f64) as i32;
+    let cx1 = (max_x + margin).ceil().max(0.0).min(img_w as f64) as i32;
+    let cy1 = (max_y + margin).ceil().max(0.0).min(img_h as f64) as i32;
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return None;
+    }
+
+    let bw = (cx1 - cx0) as usize;
+    let bh = (cy1 - cy0) as usize;
+    let mut mask = vec![false; bw * bh];
+
+    if points.len() == 1 {
+        let sx = points[0].0 as f64;
+        let sy = points[0].1 as f64;
+        if sx.is_finite() && sy.is_finite() {
+            let lx0 = (sx - margin).floor().max(cx0 as f64).min(cx1 as f64) as i32;
+            let lx1 = (sx + margin).ceil().max(cx0 as f64).min(cx1 as f64) as i32;
+            let ly0 = (sy - margin).floor().max(cy0 as f64).min(cy1 as f64) as i32;
+            let ly1 = (sy + margin).ceil().max(cy0 as f64).min(cy1 as f64) as i32;
+            for py in ly0..ly1 {
+                let cy = py as f64 + 0.5;
+                for px in lx0..lx1 {
+                    if dist_point_to_segment(px as f64 + 0.5, cy, sx, sy, sx, sy) <= radius_stroke {
+                        mask[(py - cy0) as usize * bw + (px - cx0) as usize] = true;
+                    }
+                }
+            }
+        }
+    } else {
+        for seg in points.windows(2) {
+            let ax = seg[0].0 as f64;
+            let ay = seg[0].1 as f64;
+            let bx = seg[1].0 as f64;
+            let by = seg[1].1 as f64;
+            if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
+                continue;
+            }
+            let lx0 = (ax.min(bx) - margin).floor().max(cx0 as f64).min(cx1 as f64) as i32;
+            let ly0 = (ay.min(by) - margin).floor().max(cy0 as f64).min(cy1 as f64) as i32;
+            let lx1 = (ax.max(bx) + margin).ceil().max(cx0 as f64).min(cx1 as f64) as i32;
+            let ly1 = (ay.max(by) + margin).ceil().max(cy0 as f64).min(cy1 as f64) as i32;
+            for py in ly0..ly1 {
+                let cy = py as f64 + 0.5;
+                for px in lx0..lx1 {
+                    let idx = (py - cy0) as usize * bw + (px - cx0) as usize;
+                    if !mask[idx]
+                        && dist_point_to_segment(px as f64 + 0.5, cy, ax, ay, bx, by)
+                            <= radius_stroke
+                    {
+                        mask[idx] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    Some((cx0, cy0, cx1, cy1, mask))
+}
+
+fn draw_mosaic_rect(
     pixels: &mut [u8],
     img_w: u32,
     img_h: u32,
@@ -1185,7 +1279,66 @@ fn draw_mosaic(
     }
 }
 
-fn draw_blur(
+fn draw_mosaic(
+    pixels: &mut [u8],
+    img_w: u32,
+    img_h: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    block_size: u32,
+    points: &[(f32, f32)],
+    brush_size: u32,
+) {
+    if points.is_empty() {
+        draw_mosaic_rect(pixels, img_w, img_h, x, y, width, height, block_size);
+        return;
+    }
+
+    let Some((cx0, cy0, cx1, cy1, mask)) = build_stroke_mask(img_w, img_h, points, brush_size)
+    else {
+        return;
+    };
+
+    let bw = (cx1 - cx0) as usize;
+    let bh = (cy1 - cy0) as usize;
+    let stride = img_w as usize;
+    let mut scratch = vec![0u8; bw * bh * 4];
+    for ly in 0..bh {
+        let src_start = ((cy0 as usize + ly) * stride + cx0 as usize) * 4;
+        let dst_start = ly * bw * 4;
+        scratch[dst_start..dst_start + bw * 4]
+            .copy_from_slice(&pixels[src_start..src_start + bw * 4]);
+    }
+
+    let max_bs = img_w.max(img_h).max(2);
+    let clamped_bs = block_size.clamp(2, max_bs);
+    draw_mosaic_rect(
+        &mut scratch,
+        bw as u32,
+        bh as u32,
+        0,
+        0,
+        bw as u32,
+        bh as u32,
+        clamped_bs,
+    );
+
+    for ly in 0..bh {
+        let dst_row = (cy0 as usize + ly) * stride + cx0 as usize;
+        let src_row = ly * bw;
+        for lx in 0..bw {
+            if mask[src_row + lx] {
+                let s = (src_row + lx) * 4;
+                let d = (dst_row + lx) * 4;
+                pixels[d..d + 4].copy_from_slice(&scratch[s..s + 4]);
+            }
+        }
+    }
+}
+
+fn draw_blur_rect(
     pixels: &mut [u8],
     img_w: u32,
     img_h: u32,
@@ -1326,6 +1479,76 @@ fn draw_blur(
     }
 }
 
+fn draw_blur(
+    pixels: &mut [u8],
+    img_w: u32,
+    img_h: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    radius: u32,
+    points: &[(f32, f32)],
+    brush_size: u32,
+) {
+    if points.is_empty() {
+        draw_blur_rect(pixels, img_w, img_h, x, y, width, height, radius);
+        return;
+    }
+
+    let Some((cx0, cy0, cx1, cy1, mask)) = build_stroke_mask(img_w, img_h, points, brush_size)
+    else {
+        return;
+    };
+
+    let max_r = img_w.max(img_h).max(1);
+    let clamped_r = radius.clamp(1, max_r);
+    let pad = (clamped_r.min(32)) as i32;
+    let sx0 = (cx0 - pad).max(0);
+    let sy0 = (cy0 - pad).max(0);
+    let sx1 = (cx1 + pad).min(img_w as i32);
+    let sy1 = (cy1 + pad).min(img_h as i32);
+
+    let sw = (sx1 - sx0) as usize;
+    let sh = (sy1 - sy0) as usize;
+    let stride = img_w as usize;
+    let mut scratch = vec![0u8; sw * sh * 4];
+    for ly in 0..sh {
+        let src_start = ((sy0 as usize + ly) * stride + sx0 as usize) * 4;
+        let dst_start = ly * sw * 4;
+        scratch[dst_start..dst_start + sw * 4]
+            .copy_from_slice(&pixels[src_start..src_start + sw * 4]);
+    }
+
+    draw_blur_rect(
+        &mut scratch,
+        sw as u32,
+        sh as u32,
+        0,
+        0,
+        sw as u32,
+        sh as u32,
+        clamped_r,
+    );
+
+    let bw = (cx1 - cx0) as usize;
+    let bh = (cy1 - cy0) as usize;
+    let off_x = (cx0 - sx0) as usize;
+    let off_y = (cy0 - sy0) as usize;
+    for ly in 0..bh {
+        let dst_row = (cy0 as usize + ly) * stride + cx0 as usize;
+        let src_row = (off_y + ly) * sw + off_x;
+        let mask_row = ly * bw;
+        for lx in 0..bw {
+            if mask[mask_row + lx] {
+                let s = (src_row + lx) * 4;
+                let d = (dst_row + lx) * 4;
+                pixels[d..d + 4].copy_from_slice(&scratch[s..s + 4]);
+            }
+        }
+    }
+}
+
 pub fn rasterize(base: &RgbaImageData, ops: &[AnnotationOp]) -> RgbaImageData {
     let mut out = base.clone();
     let expected = (out.width as usize)
@@ -1415,6 +1638,8 @@ pub fn rasterize(base: &RgbaImageData, ops: &[AnnotationOp]) -> RgbaImageData {
                 width,
                 height,
                 block_size,
+                points,
+                brush_size,
             } => draw_mosaic(
                 &mut out.pixels,
                 out.width,
@@ -1424,6 +1649,8 @@ pub fn rasterize(base: &RgbaImageData, ops: &[AnnotationOp]) -> RgbaImageData {
                 *width,
                 *height,
                 *block_size,
+                points,
+                *brush_size,
             ),
             AnnotationOp::Blur {
                 x,
@@ -1431,6 +1658,8 @@ pub fn rasterize(base: &RgbaImageData, ops: &[AnnotationOp]) -> RgbaImageData {
                 width,
                 height,
                 radius,
+                points,
+                brush_size,
             } => draw_blur(
                 &mut out.pixels,
                 out.width,
@@ -1440,6 +1669,8 @@ pub fn rasterize(base: &RgbaImageData, ops: &[AnnotationOp]) -> RgbaImageData {
                 *width,
                 *height,
                 *radius,
+                points,
+                *brush_size,
             ),
         }
     }
@@ -1593,6 +1824,8 @@ mod tests {
                 width: 20,
                 height: 20,
                 block_size: 4,
+                points: Vec::new(),
+                brush_size: 0,
             }],
         );
         // Average of 0 and 255 over 4x4 checkerboard is ~128
@@ -1608,6 +1841,8 @@ mod tests {
                 width: 20,
                 height: 20,
                 radius: 2,
+                points: Vec::new(),
+                brush_size: 0,
             }],
         );
         let bp = pixel_at(&bl, 65, 5);
@@ -1648,6 +1883,8 @@ mod tests {
                 width: 0,
                 height: 5,
                 block_size: 4,
+                points: Vec::new(),
+                brush_size: 0,
             },
             AnnotationOp::Blur {
                 x: 0,
@@ -1655,6 +1892,8 @@ mod tests {
                 width: 5,
                 height: 0,
                 radius: 2,
+                points: Vec::new(),
+                brush_size: 0,
             },
         ];
         assert_eq!(rasterize(&base, &noop_ops).pixels, base.pixels);
@@ -1706,6 +1945,8 @@ mod tests {
                     width: 15,
                     height: 11,
                     radius,
+                    points: Vec::new(),
+                    brush_size: 0,
                 }],
             );
             // Reference naive computation for [3..18, 2..13]

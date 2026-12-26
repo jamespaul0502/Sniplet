@@ -16,7 +16,9 @@ export interface Point {
 
 export type ToolKind = 'rect' | 'arrow' | 'brush' | 'text' | 'mosaic' | 'blur';
 
-export type EditorTool = 'select' | ToolKind;
+export type EditorTool = ToolKind;
+
+export type MaskShape = 'rect' | 'brush';
 
 export interface RectOp {
   kind: 'rect';
@@ -65,6 +67,8 @@ export interface MosaicOp {
   width: number;
   height: number;
   block_size: number;
+  points?: Array<[number, number]>;
+  brush_size?: number;
 }
 
 export interface BlurOp {
@@ -74,6 +78,8 @@ export interface BlurOp {
   width: number;
   height: number;
   radius: number;
+  points?: Array<[number, number]>;
+  brush_size?: number;
 }
 
 export type AnnotationOp = RectOp | ArrowOp | BrushOp | TextOp | MosaicOp | BlurOp;

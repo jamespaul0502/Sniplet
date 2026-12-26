@@ -513,6 +513,154 @@ describe('annotation-state', () => {
     expect(textBigger.kind === 'text' && textBigger.font_size).toBeGreaterThan(20);
   });
 
+  it('direct move works cleanly for all 4 editable shapes (rect, arrow, brush, text) and hollow rect borders vs selected interior', () => {
+    // Large hollow rect: border hits in hitTestOp, far center does not; selected hitTestHandle returns 'move' inside!
+    const hollowRect: AnnotationOp = {
+      kind: 'rect',
+      x: 50,
+      y: 50,
+      width: 200,
+      height: 150,
+      color: '#ef4444',
+      stroke_width: 4,
+      filled: false,
+    };
+    expect(hitTestOp(hollowRect, { x: 150, y: 50 }, 8)).toBe(true); // top border
+    expect(hitTestOp(hollowRect, { x: 150, y: 125 }, 8)).toBe(false); // far interior when unselected
+    expect(hitTestHandle(hollowRect, { x: 150, y: 125 }, 8)).toBe('move'); // interior when selected
+
+    const movedRect = transformOp(hollowRect, 'move', { x: 150, y: 125 }, { x: 180, y: 155 });
+    expect(movedRect.kind === 'rect' && [movedRect.x, movedRect.y]).toEqual([80, 80]);
+
+    // Arrow move
+    const arrow: AnnotationOp = { kind: 'arrow', x1: 20, y1: 30, x2: 120, y2: 90, color: '#22c55e', stroke_width: 4 };
+    expect(hitTestOp(arrow, { x: 70, y: 60 }, 8)).toBe(true);
+    expect(hitTestHandle(arrow, { x: 70, y: 60 }, 8)).toBe('move');
+    const movedArrow = transformOp(arrow, 'move', { x: 70, y: 60 }, { x: 95, y: 75 });
+    expect(movedArrow.kind === 'arrow' && [movedArrow.x1, movedArrow.y1, movedArrow.x2, movedArrow.y2]).toEqual([45, 45, 145, 105]);
+
+    // Brush move
+    const brush: AnnotationOp = { kind: 'brush', points: [[10, 20], [40, 60]], color: '#3b82f6', stroke_width: 4 };
+    expect(hitTestOp(brush, { x: 25, y: 40 }, 8)).toBe(true);
+    expect(hitTestHandle(brush, { x: 25, y: 40 }, 8)).toBe('move');
+    const movedBrush = transformOp(brush, 'move', { x: 25, y: 40 }, { x: 35, y: 55 });
+    expect(movedBrush.kind === 'brush' && movedBrush.points).toEqual([[20, 35], [50, 75]]);
+
+    // Text move & live font_size update via AnnotationState.replaceAt (undoable)
+    const text: AnnotationOp = { kind: 'text', x: 60, y: 80, text: '标注', color: '#ffffff', font_size: 24 };
+    expect(hitTestOp(text, { x: 75, y: 92 }, 8)).toBe(true);
+    expect(hitTestHandle(text, { x: 75, y: 92 }, 8)).toBe('move');
+    const movedText = transformOp(text, 'move', { x: 75, y: 92 }, { x: 105, y: 112 });
+    expect(movedText.kind === 'text' && [movedText.x, movedText.y]).toEqual([90, 100]);
+
+    const state = new AnnotationState();
+    state.push(text);
+    state.replaceAt(0, { ...text, font_size: 48 });
+    const afterUpdate = state.getOps()[0];
+    expect(afterUpdate.kind === 'text' && afterUpdate.font_size).toBe(48);
+    state.undo();
+    const afterUndo = state.getOps()[0];
+    expect(afterUndo.kind === 'text' && afterUndo.font_size).toBe(24);
+    state.redo();
+    const afterRedo = state.getOps()[0];
+    expect(afterRedo.kind === 'text' && afterRedo.font_size).toBe(48);
+  });
+
+  it('brush-mode mosaic and blur support bounds, crop translation, hit-testing, transforms, and stroke-masked rendering', () => {
+    const mosaicBrush: AnnotationOp = {
+      kind: 'mosaic',
+      x: 10,
+      y: 10,
+      width: 60,
+      height: 60,
+      block_size: 8,
+      points: [[20, 20], [60, 60]],
+      brush_size: 16,
+    };
+    const blurBrush: AnnotationOp = {
+      kind: 'blur',
+      x: 10,
+      y: 10,
+      width: 60,
+      height: 60,
+      radius: 4,
+      points: [[20, 20], [60, 60]],
+      brush_size: 16,
+    };
+
+    // Bounds expand by brush_size / 2 = 8 around [20..60]
+    expect(getOpBounds(mosaicBrush)).toEqual({
+      x: 12,
+      y: 12,
+      width: 56,
+      height: 56,
+      cx: 40,
+      cy: 40,
+      rotation: 0,
+    });
+
+    // Hit-test along diagonal stroke hits (40,40) and misses far corner (20,60)
+    expect(hitTestOp(mosaicBrush, { x: 40, y: 40 }, 4)).toBe(true);
+    expect(hitTestOp(mosaicBrush, { x: 20, y: 60 }, 4)).toBe(false);
+    expect(hitTestOp(blurBrush, { x: 40, y: 40 }, 4)).toBe(true);
+    expect(hitTestOp(blurBrush, { x: 20, y: 60 }, 4)).toBe(false);
+
+    // Crop translation shifts both bbox and points while preserving brush_size
+    const backendMosaic = translateOpToCrop(mosaicBrush, { x: 10, y: 5 });
+    expect(backendMosaic).toEqual({
+      kind: 'mosaic',
+      x: 0,
+      y: 5,
+      width: 60,
+      height: 60,
+      block_size: 8,
+      points: [[10, 15], [50, 55]],
+      brush_size: 16,
+    });
+    const backendBlur = translateOpToCrop(blurBrush, { x: 10, y: 5 });
+    expect(backendBlur).toEqual({
+      kind: 'blur',
+      x: 0,
+      y: 5,
+      width: 60,
+      height: 60,
+      radius: 4,
+      points: [[10, 15], [50, 55]],
+      brush_size: 16,
+    });
+
+    // Transform move shifts points
+    const movedMask = transformOp(mosaicBrush, 'move', { x: 20, y: 20 }, { x: 30, y: 35 });
+    expect(movedMask.kind === 'mosaic' && movedMask.points).toEqual([[30, 35], [70, 75]]);
+
+    // Rendering brush-mode mosaic modifies pixels along the stroke but leaves distant corner inside bbox untouched!
+    const ctxM = createMockCanvasContext(100, 100);
+    // Create high-contrast checkerboard so mosaic/blur definitely change pixels
+    for (let y = 0; y < 100; y++) {
+      for (let x = 0; x < 100; x++) {
+        const idx = (y * 100 + x) * 4;
+        const v = (x + y) % 2 === 0 ? 250 : 10;
+        ctxM.backing[idx] = v;
+        ctxM.backing[idx + 1] = v;
+        ctxM.backing[idx + 2] = v;
+        ctxM.backing[idx + 3] = 255;
+      }
+    }
+    const origM = new Uint8ClampedArray(ctxM.backing);
+    renderAnnotations(ctxM, null, [mosaicBrush]);
+    // Pixel right on stroke center (40, 40) is mosaicked (averaged ~130, changed from 250)
+    expect(ctxM.backing[(40 * 100 + 40) * 4]).not.toBe(origM[(40 * 100 + 40) * 4]);
+    // Distant pixel (20, 60) inside bbox [12..68] x [12..68] is > 8px from diagonal -> UNTOUCHED!
+    expect(ctxM.backing[(60 * 100 + 20) * 4]).toBe(origM[(60 * 100 + 20) * 4]);
+
+    // Same verification for brush-mode blur
+    const ctxB = createMockCanvasContext(100, 100);
+    ctxB.backing.set(origM);
+    renderAnnotations(ctxB, null, [blurBrush]);
+    expect(ctxB.backing[(40 * 100 + 40) * 4]).not.toBe(origM[(40 * 100 + 40) * 4]);
+    expect(ctxB.backing[(60 * 100 + 20) * 4]).toBe(origM[(60 * 100 + 20) * 4]);
+  });
+
   it('hitTestRectHandle and resizeRectByHandle support 8-handle selection resizing and border dragging', () => {
     const sel: Rect = { x: 100, y: 100, width: 200, height: 150 };
     expect(hitTestRectHandle(sel, { x: 100, y: 100 }, 8)).toBe('nw');

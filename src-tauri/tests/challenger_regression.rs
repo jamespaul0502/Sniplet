@@ -87,25 +87,51 @@ fn regression_rasterize_mosaic_and_blur_u32_max_do_not_panic_or_hang() {
     let base = solid_rgba(32, 32, [120, 140, 160, 255]);
     let out_mosaic = rasterize(
         &base,
-        &[AnnotationOp::Mosaic {
-            x: 0,
-            y: 0,
-            width: 16,
-            height: 16,
-            block_size: u32::MAX,
-        }],
+        &[
+            AnnotationOp::Mosaic {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+                block_size: u32::MAX,
+                points: Vec::new(),
+                brush_size: 0,
+            },
+            AnnotationOp::Mosaic {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                block_size: u32::MAX,
+                points: vec![(-1e20, -1e20), (1e20, 1e20)],
+                brush_size: u32::MAX,
+            },
+        ],
     );
     assert_eq!(out_mosaic.width, 32);
 
     let out_blur = rasterize(
         &base,
-        &[AnnotationOp::Blur {
-            x: 0,
-            y: 0,
-            width: 16,
-            height: 16,
-            radius: u32::MAX,
-        }],
+        &[
+            AnnotationOp::Blur {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+                radius: u32::MAX,
+                points: Vec::new(),
+                brush_size: 0,
+            },
+            AnnotationOp::Blur {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                radius: u32::MAX,
+                points: vec![(-1e20, 1e20), (1e20, -1e20)],
+                brush_size: u32::MAX,
+            },
+        ],
     );
     assert_eq!(out_blur.width, 32);
 }

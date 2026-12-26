@@ -1,50 +1,5 @@
 <script lang="ts">
-import type { HistoryEntry, IconName, ThemeMode } from '../types/sniplet';
-
-export const LIGHTBOX_MIN_ZOOM = 0.1;
-export const LIGHTBOX_MAX_ZOOM = 8;
-export const LIGHTBOX_ZOOM_STEP = 1.25;
-
-export function clampLightboxZoom(scale: number): number {
-  if (!Number.isFinite(scale) || scale <= 0) return 1;
-  const clamped = Math.min(LIGHTBOX_MAX_ZOOM, Math.max(LIGHTBOX_MIN_ZOOM, scale));
-  return Math.round(clamped * 100) / 100;
-}
-
-export function stepLightboxZoom(
-  current: number,
-  direction: 'in' | 'out',
-  factor = LIGHTBOX_ZOOM_STEP,
-): number {
-  const safeCurrent = Number.isFinite(current) && current > 0 ? current : 1;
-  const next = direction === 'in' ? safeCurrent * factor : safeCurrent / factor;
-  return clampLightboxZoom(next);
-}
-
-export function resolveAdjacentPreviewId(
-  entries: readonly HistoryEntry[],
-  currentId: string | null,
-  delta: -1 | 1,
-): string | null {
-  if (!currentId || entries.length === 0) return null;
-  const idx = entries.findIndex((item) => item.id === currentId);
-  if (idx < 0) return null;
-  const nextIdx = idx + delta;
-  if (nextIdx < 0 || nextIdx >= entries.length) return null;
-  return entries[nextIdx].id;
-}
-
-export function resolvePreviewIdAfterDelete(
-  entries: readonly HistoryEntry[],
-  deletedId: string,
-): string | null {
-  const idx = entries.findIndex((item) => item.id === deletedId);
-  if (idx < 0 || entries.length <= 1) return null;
-  if (idx + 1 < entries.length) {
-    return entries[idx + 1].id;
-  }
-  return entries[idx - 1].id;
-}
+import type { IconName, ThemeMode } from '../types/sniplet';
 
 export function isInteractiveTitlebarTarget(target: EventTarget | null): boolean {
   if (!target || typeof (target as Element).closest !== 'function') {
@@ -82,7 +37,6 @@ export function getThemeModeIcon(mode: ThemeMode): IconName {
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
-import AnnotationCanvas from '../components/AnnotationCanvas.vue';
 import AppleIcon from '../components/AppleIcon.vue';
 import SettingsPanel from '../components/SettingsPanel.vue';
 import { formatSourceLabel, formatTimestamp } from '../lib/history-model';
@@ -92,14 +46,14 @@ import {
   copyHistoryItem,
   deleteHistoryItem,
   exitApp,
-  exportHistoryAnnotated,
   getCurrentWindowHandle,
-  getHistoryImageDataUrl,
   getHistoryThumbnailDataUrl,
   getLifecycleState,
   getSettings,
   listenEvent,
   listHistory,
+  openHistoryEditorWindow,
+  openHistoryPreviewWindow,
   openScrollCaptureMode,
   pinHistoryItem,
   saveHistoryItem,
@@ -109,8 +63,7 @@ import {
 } from '../lib/tauri-bridge';
 import type {
   AppSettings,
-  BackendAnnotationOp,
-  ExportFormat,
+  HistoryEntry,
   HistorySource,
   LifecycleStatus,
   TauriErrorLike,
@@ -125,15 +78,11 @@ const FILTER_TABS: Array<{ source: HistorySource; label: string }> = [
   { source: 'scroll', label: '滚动' },
 ];
 
-const MAX_FULL_IMAGE_CACHE = 6;
-
 const { themeMode } = useTheme();
 
 const entries = ref<HistoryEntry[]>([]);
 const activeSource = ref<HistorySource>('all');
 const thumbMap = reactive<Record<string, string>>({});
-const fullImageMap = reactive<Record<string, string>>({});
-const fullImageOrder: string[] = [];
 
 const lifecycle = ref<LifecycleStatus | null>(null);
 const settingsOpen = ref(false);
@@ -141,7 +90,6 @@ const currentSettings = ref<AppSettings | null>(null);
 const activeRegionShortcut = ref('F1');
 const historyMaxItems = ref(50);
 const hideMainOnCapture = ref(true);
-const defaultExportFormat = ref<ExportFormat>('png');
 const updatingHideMain = ref(false);
 const updatingTheme = ref(false);
 const isWindowMaximized = ref(false);
@@ -154,30 +102,7 @@ let lastRefreshAt = 0;
 let thumbGeneration = 0;
 let unlistenOpenSettings: (() => void) | null = null;
 let unlistenSettingsUpdated: (() => void) | null = null;
-
-// Lightbox preview state
-const previewId = ref<string | null>(null);
-const previewLoading = ref(false);
-const previewZoomMode = ref<'fit' | 'custom'>('fit');
-const previewZoom = ref(1);
-const previewPanX = ref(0);
-const previewPanY = ref(0);
-const previewIsPanning = ref(false);
-const previewImgRef = ref<HTMLImageElement | null>(null);
-let previewLoadGen = 0;
-let panStartX = 0;
-let panStartY = 0;
-let panOriginX = 0;
-let panOriginY = 0;
-let panMoved = false;
-
-// In-window modal annotator state
-const annotatingEntry = ref<HistoryEntry | null>(null);
-const annotatorImageUrl = ref('');
-const annotatorLoading = ref(false);
-const annotatorBusy = ref(false);
-const annotatorError = ref('');
-let annotatorLoadGen = 0;
+let unlistenHistoryUpdated: (() => void) | null = null;
 
 const filteredEntries = computed(() => {
   if (!activeSource.value || activeSource.value === 'all') {
@@ -221,57 +146,6 @@ const hotkeyStatusClass = computed(() => {
   return `pill ${lifecycle.value.hotkey_registered ? 'ok' : 'warn'}`;
 });
 
-// Lightbox computed properties
-const previewEntry = computed<HistoryEntry | null>(() => {
-  if (!previewId.value) return null;
-  return (
-    filteredEntries.value.find((item) => item.id === previewId.value) ??
-    entries.value.find((item) => item.id === previewId.value) ??
-    null
-  );
-});
-
-const previewIndex = computed(() => {
-  if (!previewId.value) return -1;
-  return filteredEntries.value.findIndex((item) => item.id === previewId.value);
-});
-
-const hasPrevPreview = computed(() => previewIndex.value > 0);
-const hasNextPreview = computed(
-  () => previewIndex.value >= 0 && previewIndex.value < filteredEntries.value.length - 1,
-);
-
-const previewImageSrc = computed(() => {
-  if (!previewId.value) return '';
-  return fullImageMap[previewId.value] || thumbMap[previewId.value] || '';
-});
-
-const previewIsFullResLoaded = computed(() => {
-  if (!previewId.value) return false;
-  return Boolean(fullImageMap[previewId.value]);
-});
-
-const previewZoomLabel = computed(() => {
-  if (previewZoomMode.value === 'fit') return '适应';
-  return `${Math.round(previewZoom.value * 100)}%`;
-});
-
-const previewImageStyle = computed(() => {
-  if (previewZoomMode.value === 'fit') {
-    return {};
-  }
-  const entry = previewEntry.value;
-  const widthPx = entry ? Math.max(1, Math.round(entry.width * previewZoom.value)) : undefined;
-  const heightPx = entry ? Math.max(1, Math.round(entry.height * previewZoom.value)) : undefined;
-  return {
-    width: widthPx ? `${widthPx}px` : undefined,
-    height: heightPx ? `${heightPx}px` : undefined,
-    maxWidth: 'none',
-    maxHeight: 'none',
-    transform: `translate3d(${previewPanX.value}px, ${previewPanY.value}px, 0)`,
-  };
-});
-
 function formatError(err: unknown): string {
   const e = err as TauriErrorLike | undefined;
   return e?.message || String(err);
@@ -286,41 +160,12 @@ function showToast(msg: string) {
   }, 2200);
 }
 
-function cacheFullImage(id: string, url: string) {
-  fullImageMap[id] = url;
-  const existingIdx = fullImageOrder.indexOf(id);
-  if (existingIdx >= 0) {
-    fullImageOrder.splice(existingIdx, 1);
-  }
-  fullImageOrder.push(id);
-  while (fullImageOrder.length > MAX_FULL_IMAGE_CACHE) {
-    const oldest = fullImageOrder.shift();
-    if (oldest && oldest !== previewId.value && oldest !== annotatingEntry.value?.id) {
-      delete fullImageMap[oldest];
-    }
-  }
-}
-
-function evictCachedImage(id: string) {
-  delete thumbMap[id];
-  delete fullImageMap[id];
-  const idx = fullImageOrder.indexOf(id);
-  if (idx >= 0) {
-    fullImageOrder.splice(idx, 1);
-  }
-}
-
 async function loadThumbnails(list: HistoryEntry[]) {
   const gen = ++thumbGeneration;
   const activeIds = new Set(list.map((e) => e.id));
   for (const cachedId of Object.keys(thumbMap)) {
     if (!activeIds.has(cachedId)) {
       delete thumbMap[cachedId];
-    }
-  }
-  for (const cachedId of Object.keys(fullImageMap)) {
-    if (!activeIds.has(cachedId)) {
-      delete fullImageMap[cachedId];
     }
   }
 
@@ -379,13 +224,6 @@ function applySettingsSnapshot(settings: AppSettings) {
   activeRegionShortcut.value = settings.shortcuts?.capture_region?.trim() || '';
   hideMainOnCapture.value = Boolean(settings.hide_main_on_capture);
   applyThemeMode(normalizeThemeMode(settings.theme));
-  if (
-    settings.default_export_format === 'png' ||
-    settings.default_export_format === 'jpeg' ||
-    settings.default_export_format === 'bmp'
-  ) {
-    defaultExportFormat.value = settings.default_export_format;
-  }
   if (typeof settings.history_max_items === 'number' && settings.history_max_items >= 10) {
     historyMaxItems.value = settings.history_max_items;
   }
@@ -580,6 +418,22 @@ async function handleExit() {
   }
 }
 
+async function handleOpenPreview(id: string) {
+  try {
+    await openHistoryPreviewWindow(id);
+  } catch (err) {
+    showToast(`打开预览窗口失败: ${formatError(err)}`);
+  }
+}
+
+async function handleOpenEditor(id: string) {
+  try {
+    await openHistoryEditorWindow(id);
+  } catch (err) {
+    showToast(`打开标注编辑器失败: ${formatError(err)}`);
+  }
+}
+
 async function handleCopyItem(id: string) {
   try {
     await copyHistoryItem(id);
@@ -613,303 +467,19 @@ async function handlePinItem(id: string) {
 }
 
 async function handleDeleteItem(id: string) {
-  const nextPreview =
-    previewId.value === id ? resolvePreviewIdAfterDelete(filteredEntries.value, id) : previewId.value;
   try {
     await deleteHistoryItem(id);
-    evictCachedImage(id);
+    delete thumbMap[id];
     entries.value = entries.value.filter((item) => item.id !== id);
-    if (previewId.value === id) {
-      if (nextPreview) {
-        void openPreview(nextPreview);
-      } else {
-        closePreview();
-      }
-    }
     showToast('已删除记录');
   } catch (err) {
     showToast(`删除失败: ${formatError(err)}`);
   }
 }
 
-// ---------- Lightbox Preview ----------
-function resetPreviewTransform() {
-  previewZoomMode.value = 'fit';
-  previewZoom.value = 1;
-  previewPanX.value = 0;
-  previewPanY.value = 0;
-  previewIsPanning.value = false;
-}
-
-function getEffectiveCurrentZoom(): number {
-  if (previewZoomMode.value === 'custom') {
-    return previewZoom.value;
-  }
-  const img = previewImgRef.value;
-  const entry = previewEntry.value;
-  if (img && entry && entry.width > 0) {
-    const renderedWidth = img.getBoundingClientRect().width;
-    if (renderedWidth > 0) {
-      return clampLightboxZoom(renderedWidth / entry.width);
-    }
-  }
-  return 1;
-}
-
-function zoomPreview(direction: 'in' | 'out') {
-  const base = getEffectiveCurrentZoom();
-  previewZoomMode.value = 'custom';
-  previewZoom.value = stepLightboxZoom(base, direction);
-}
-
-function setPreviewActualSize() {
-  previewZoomMode.value = 'custom';
-  previewZoom.value = 1;
-  previewPanX.value = 0;
-  previewPanY.value = 0;
-}
-
-function setPreviewFit() {
-  resetPreviewTransform();
-}
-
-function togglePreviewFitOrActual() {
-  if (previewZoomMode.value === 'fit') {
-    setPreviewActualSize();
-  } else {
-    setPreviewFit();
-  }
-}
-
-async function openPreview(id: string) {
-  previewId.value = id;
-  resetPreviewTransform();
-
-  if (fullImageMap[id]) {
-    previewLoading.value = false;
-    return;
-  }
-
-  const gen = ++previewLoadGen;
-  previewLoading.value = true;
-  try {
-    const fullUrl = await getHistoryImageDataUrl(id);
-    if (gen === previewLoadGen && previewId.value === id) {
-      cacheFullImage(id, fullUrl);
-    }
-  } catch (err) {
-    if (gen === previewLoadGen && previewId.value === id) {
-      showToast(`加载原图失败: ${formatError(err)}`);
-    }
-  } finally {
-    if (gen === previewLoadGen) {
-      previewLoading.value = false;
-    }
-  }
-}
-
-function closePreview() {
-  previewLoadGen++;
-  previewId.value = null;
-  previewLoading.value = false;
-  resetPreviewTransform();
-}
-
-function navigatePreview(delta: -1 | 1) {
-  const nextId = resolveAdjacentPreviewId(filteredEntries.value, previewId.value, delta);
-  if (nextId) {
-    void openPreview(nextId);
-  }
-}
-
-function onLightboxWheel(e: WheelEvent) {
-  if (!previewEntry.value) return;
-  e.preventDefault();
-  if (e.deltaY < 0) {
-    zoomPreview('in');
-  } else if (e.deltaY > 0) {
-    zoomPreview('out');
-  }
-}
-
-function onLightboxImagePointerDown(e: PointerEvent) {
-  if (e.button !== 0 || previewZoomMode.value !== 'custom') return;
-  e.preventDefault();
-  previewIsPanning.value = true;
-  panMoved = false;
-  panStartX = e.clientX;
-  panStartY = e.clientY;
-  panOriginX = previewPanX.value;
-  panOriginY = previewPanY.value;
-  (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId);
-}
-
-function onLightboxImagePointerMove(e: PointerEvent) {
-  if (!previewIsPanning.value) return;
-  const dx = e.clientX - panStartX;
-  const dy = e.clientY - panStartY;
-  if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
-    panMoved = true;
-  }
-  previewPanX.value = panOriginX + dx;
-  previewPanY.value = panOriginY + dy;
-}
-
-function onLightboxImagePointerUp(e: PointerEvent) {
-  if (!previewIsPanning.value) return;
-  previewIsPanning.value = false;
-  (e.currentTarget as HTMLElement | null)?.releasePointerCapture?.(e.pointerId);
-}
-
-function onLightboxStageClick(e: MouseEvent) {
-  if (panMoved) {
-    panMoved = false;
-    return;
-  }
-  if (e.target === e.currentTarget) {
-    closePreview();
-  }
-}
-
-// ---------- In-Window Modal Annotator ----------
-async function openAnnotator(entry: HistoryEntry) {
-  if (previewId.value) {
-    closePreview();
-  }
-  annotatingEntry.value = entry;
-  annotatorError.value = '';
-  annotatorBusy.value = false;
-
-  if (fullImageMap[entry.id]) {
-    annotatorImageUrl.value = fullImageMap[entry.id];
-    annotatorLoading.value = false;
-    return;
-  }
-
-  const gen = ++annotatorLoadGen;
-  annotatorImageUrl.value = '';
-  annotatorLoading.value = true;
-  try {
-    const fullUrl = await getHistoryImageDataUrl(entry.id);
-    if (gen === annotatorLoadGen && annotatingEntry.value?.id === entry.id) {
-      cacheFullImage(entry.id, fullUrl);
-      annotatorImageUrl.value = fullUrl;
-    }
-  } catch (err) {
-    if (gen === annotatorLoadGen && annotatingEntry.value?.id === entry.id) {
-      const msg = formatError(err);
-      annotatorError.value = `加载待标注原图失败: ${msg}`;
-      showToast(`打开标注失败: ${msg}`);
-    }
-  } finally {
-    if (gen === annotatorLoadGen) {
-      annotatorLoading.value = false;
-    }
-  }
-}
-
-function closeAnnotator(force = false) {
-  if (annotatorBusy.value && !force) return;
-  annotatorLoadGen++;
-  annotatingEntry.value = null;
-  annotatorImageUrl.value = '';
-  annotatorLoading.value = false;
-  annotatorBusy.value = false;
-  annotatorError.value = '';
-}
-
-async function handleAnnotatorExport(
-  action: 'copy' | 'save' | 'pin',
-  ops: BackendAnnotationOp[],
-  format: ExportFormat | null = null,
-) {
-  const entry = annotatingEntry.value;
-  if (!entry || annotatorBusy.value) return;
-  annotatorBusy.value = true;
-  try {
-    const result = await exportHistoryAnnotated(entry.id, ops, action, null, format);
-    if (action === 'copy') {
-      showToast('已复制标注结果到剪贴板');
-    } else if (action === 'pin') {
-      showToast('已创建置顶贴图');
-    } else if (action === 'save') {
-      if (!result) {
-        return;
-      }
-      showToast(`已保存: ${result}`);
-    }
-    closeAnnotator(true);
-    void refreshHistory(true);
-  } catch (err) {
-    const e = err as TauriErrorLike | undefined;
-    if (action === 'save' && e?.code === 'cancelled') {
-      return;
-    }
-    const label = action === 'copy' ? '复制' : action === 'pin' ? '贴图' : '保存';
-    showToast(`${label}标注结果失败: ${formatError(err)}`);
-  } finally {
-    annotatorBusy.value = false;
-  }
-}
-
-function handleAnnotatorCopy(ops: BackendAnnotationOp[]) {
-  void handleAnnotatorExport('copy', ops, null);
-}
-
-function handleAnnotatorSave(ops: BackendAnnotationOp[], format: ExportFormat) {
-  void handleAnnotatorExport('save', ops, format);
-}
-
-function handleAnnotatorPin(ops: BackendAnnotationOp[]) {
-  void handleAnnotatorExport('pin', ops, null);
-}
-
-// ---------- Global Keyboard Navigation ----------
-function onWindowKeydown(e: KeyboardEvent) {
-  if (annotatingEntry.value) {
-    if (e.key === 'Escape' && (annotatorLoading.value || Boolean(annotatorError.value))) {
-      e.preventDefault();
-      closeAnnotator();
-    }
-    return;
-  }
-
-  if (settingsOpen.value) {
-    return;
-  }
-
-  if (!previewEntry.value) {
-    return;
-  }
-
-  if (e.key === 'Escape') {
-    e.preventDefault();
-    closePreview();
-  } else if (e.key === 'ArrowLeft') {
-    e.preventDefault();
-    navigatePreview(-1);
-  } else if (e.key === 'ArrowRight') {
-    e.preventDefault();
-    navigatePreview(1);
-  } else if (e.key === '+' || e.key === '=') {
-    e.preventDefault();
-    zoomPreview('in');
-  } else if (e.key === '-') {
-    e.preventDefault();
-    zoomPreview('out');
-  } else if (e.key === '0') {
-    e.preventDefault();
-    setPreviewFit();
-  } else if (e.key === '1') {
-    e.preventDefault();
-    setPreviewActualSize();
-  }
-}
-
 onMounted(async () => {
   window.addEventListener('focus', onWindowFocus);
   window.addEventListener('resize', onWindowResize);
-  window.addEventListener('keydown', onWindowKeydown);
   try {
     unlistenOpenSettings = await listenEvent<void>('sniplet://open-settings', () => {
       settingsOpen.value = true;
@@ -919,6 +489,9 @@ onMounted(async () => {
         applySettingsSnapshot(updated);
       }
       void refreshLifecycle();
+      void refreshHistory(true);
+    });
+    unlistenHistoryUpdated = await listenEvent<void>('sniplet://history-updated', () => {
       void refreshHistory(true);
     });
   } catch {
@@ -933,7 +506,6 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('focus', onWindowFocus);
   window.removeEventListener('resize', onWindowResize);
-  window.removeEventListener('keydown', onWindowKeydown);
   if (toastTimer) clearTimeout(toastTimer);
   if (unlistenOpenSettings) {
     unlistenOpenSettings();
@@ -942,6 +514,10 @@ onBeforeUnmount(() => {
   if (unlistenSettingsUpdated) {
     unlistenSettingsUpdated();
     unlistenSettingsUpdated = null;
+  }
+  if (unlistenHistoryUpdated) {
+    unlistenHistoryUpdated();
+    unlistenHistoryUpdated = null;
   }
 });
 </script>
@@ -1144,10 +720,10 @@ onBeforeUnmount(() => {
             class="history-thumb-box"
             role="button"
             tabindex="0"
-            :title="`点击预览原图 (${entry.width} × ${entry.height})`"
-            @click="openPreview(entry.id)"
-            @keydown.enter="openPreview(entry.id)"
-            @keydown.space.prevent="openPreview(entry.id)"
+            :title="`点击在独立窗口预览原图 (${entry.width} × ${entry.height})`"
+            @click="handleOpenPreview(entry.id)"
+            @keydown.enter="handleOpenPreview(entry.id)"
+            @keydown.space.prevent="handleOpenPreview(entry.id)"
           >
             <span class="history-source-badge liquid-glass">
               {{ formatSourceLabel(entry.source) }}
@@ -1159,7 +735,7 @@ onBeforeUnmount(() => {
             />
             <span class="history-thumb-hover-tag liquid-glass" aria-hidden="true">
               <AppleIcon name="zoom-in" :size="12" />
-              预览大图
+              独立预览
             </span>
           </div>
           <div class="history-meta">
@@ -1180,8 +756,8 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="card-action-btn"
-                title="在窗口内标注"
-                @click="openAnnotator(entry)"
+                title="在独立窗口中标注"
+                @click="handleOpenEditor(entry.id)"
               >
                 <AppleIcon name="brush" :size="13" />
                 <span>标注</span>
@@ -1230,247 +806,6 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </main>
-  </div>
-
-  <!-- Full-size Image Preview Lightbox -->
-  <div
-    v-if="previewEntry"
-    id="history-lightbox"
-    class="lightbox-backdrop"
-    role="dialog"
-    aria-modal="true"
-    aria-label="原图预览"
-  >
-    <header class="lightbox-header">
-      <div class="lightbox-meta-pill liquid-glass-elevated">
-        <span class="pill">{{ formatSourceLabel(previewEntry.source) }}</span>
-        <span class="lightbox-meta-item">{{ previewEntry.width }} × {{ previewEntry.height }}</span>
-        <span class="lightbox-meta-sep" aria-hidden="true">·</span>
-        <span>{{ formatTimestamp(previewEntry.created_at_ms) }}</span>
-        <span v-if="previewIndex >= 0" class="lightbox-meta-counter">
-          {{ previewIndex + 1 }} / {{ filteredEntries.length }}
-        </span>
-        <span v-if="previewLoading && !previewIsFullResLoaded" class="lightbox-loading-pill">
-          原图加载中...
-        </span>
-      </div>
-
-      <div class="lightbox-zoom-controls liquid-glass-elevated">
-        <button
-          id="btn-lightbox-zoom-out"
-          class="btn btn-sm btn-icon btn-ghost"
-          type="button"
-          title="缩小 (-)"
-          aria-label="缩小"
-          @click="zoomPreview('out')"
-        >
-          <AppleIcon name="zoom-out" :size="15" />
-        </button>
-        <span id="lightbox-zoom-label" class="lightbox-zoom-readout">{{ previewZoomLabel }}</span>
-        <button
-          id="btn-lightbox-zoom-in"
-          class="btn btn-sm btn-icon btn-ghost"
-          type="button"
-          title="放大 (+)"
-          aria-label="放大"
-          @click="zoomPreview('in')"
-        >
-          <AppleIcon name="zoom-in" :size="15" />
-        </button>
-        <button
-          id="btn-lightbox-zoom-actual"
-          class="btn btn-sm btn-ghost"
-          :class="{ active: previewZoomMode === 'custom' && previewZoom === 1 }"
-          type="button"
-          title="原始尺寸 (1)"
-          @click="setPreviewActualSize"
-        >
-          1:1
-        </button>
-        <button
-          id="btn-lightbox-zoom-fit"
-          class="btn btn-sm btn-ghost"
-          :class="{ active: previewZoomMode === 'fit' }"
-          type="button"
-          title="适应窗口 (0)"
-          @click="setPreviewFit"
-        >
-          <AppleIcon name="fit" :size="14" />
-          <span>适应</span>
-        </button>
-        <span class="toolbar-sep" />
-        <button
-          id="btn-lightbox-close"
-          class="btn btn-sm btn-icon btn-ghost"
-          type="button"
-          title="关闭 (Esc)"
-          aria-label="关闭预览"
-          @click="closePreview"
-        >
-          <AppleIcon name="close" :size="15" />
-        </button>
-      </div>
-    </header>
-
-    <div
-      class="lightbox-stage"
-      :class="{ 'is-zoomed': previewZoomMode === 'custom', 'is-panning': previewIsPanning }"
-      @click="onLightboxStageClick"
-      @wheel="onLightboxWheel"
-    >
-      <button
-        v-if="hasPrevPreview"
-        id="btn-lightbox-prev"
-        class="lightbox-nav-btn liquid-glass-elevated prev"
-        type="button"
-        title="上一张 (←)"
-        aria-label="上一张"
-        @click.stop="navigatePreview(-1)"
-      >
-        <AppleIcon name="chevron-left" :size="20" />
-      </button>
-
-      <img
-        ref="previewImgRef"
-        id="lightbox-image"
-        class="lightbox-image"
-        :class="{ 'is-fit': previewZoomMode === 'fit' }"
-        :style="previewImageStyle"
-        :src="previewImageSrc"
-        :alt="`预览 ${previewEntry.width}×${previewEntry.height}`"
-        draggable="false"
-        @click.stop
-        @dblclick.stop="togglePreviewFitOrActual"
-        @pointerdown="onLightboxImagePointerDown"
-        @pointermove="onLightboxImagePointerMove"
-        @pointerup="onLightboxImagePointerUp"
-        @pointercancel="onLightboxImagePointerUp"
-      />
-
-      <button
-        v-if="hasNextPreview"
-        id="btn-lightbox-next"
-        class="lightbox-nav-btn liquid-glass-elevated next"
-        type="button"
-        title="下一张 (→)"
-        aria-label="下一张"
-        @click.stop="navigatePreview(1)"
-      >
-        <AppleIcon name="chevron-right" :size="20" />
-      </button>
-    </div>
-
-    <footer class="lightbox-footer">
-      <div class="lightbox-dock liquid-glass-elevated">
-        <button
-          id="btn-lightbox-copy"
-          type="button"
-          class="btn btn-sm btn-primary btn-pill"
-          @click="handleCopyItem(previewEntry.id)"
-        >
-          <AppleIcon name="copy" :size="14" />
-          <span>复制</span>
-        </button>
-        <button
-          id="btn-lightbox-save"
-          type="button"
-          class="btn btn-sm btn-ghost btn-pill"
-          @click="handleSaveItem(previewEntry.id)"
-        >
-          <AppleIcon name="save" :size="14" />
-          <span>保存</span>
-        </button>
-        <button
-          id="btn-lightbox-annotate"
-          type="button"
-          class="btn btn-sm btn-ghost btn-pill"
-          @click="openAnnotator(previewEntry)"
-        >
-          <AppleIcon name="brush" :size="14" />
-          <span>标注</span>
-        </button>
-        <button
-          id="btn-lightbox-pin"
-          type="button"
-          class="btn btn-sm btn-ghost btn-pill"
-          @click="handlePinItem(previewEntry.id)"
-        >
-          <AppleIcon name="pin" :size="14" />
-          <span>贴图</span>
-        </button>
-        <span class="toolbar-sep" />
-        <button
-          id="btn-lightbox-delete"
-          type="button"
-          class="btn btn-sm btn-danger btn-pill"
-          @click="handleDeleteItem(previewEntry.id)"
-        >
-          <AppleIcon name="trash" :size="14" />
-          <span>删除</span>
-        </button>
-      </div>
-      <div class="lightbox-shortcut-hint">
-        滚轮缩放 · 双击切换 1:1 / 适应 · ← / → 切换 · Esc 关闭
-      </div>
-    </footer>
-  </div>
-
-  <!-- In-Window History Modal Annotator -->
-  <div
-    v-if="annotatingEntry"
-    id="history-annotator-backdrop"
-    class="annotator-backdrop"
-    role="dialog"
-    aria-modal="true"
-    aria-label="历史图片标注"
-  >
-    <div class="annotator-modal">
-      <header class="annotator-header">
-        <div class="annotator-header-info">
-          <span class="annotator-title">图片标注</span>
-          <span class="pill">{{ formatSourceLabel(annotatingEntry.source) }}</span>
-          <span class="annotator-meta">
-            {{ annotatingEntry.width }} × {{ annotatingEntry.height }} ·
-            {{ formatTimestamp(annotatingEntry.created_at_ms) }}
-          </span>
-        </div>
-        <button
-          id="btn-annotator-close"
-          class="btn btn-sm btn-icon btn-ghost"
-          type="button"
-          title="关闭标注 (Esc)"
-          aria-label="关闭标注"
-          :disabled="annotatorBusy"
-          @click="closeAnnotator()"
-        >
-          <AppleIcon name="close" :size="15" />
-        </button>
-      </header>
-
-      <div class="annotator-body">
-        <div v-if="annotatorLoading" class="annotator-state">
-          <div>正在加载高清原图...</div>
-        </div>
-        <div v-else-if="annotatorError" class="annotator-state error">
-          <div>{{ annotatorError }}</div>
-          <button class="btn btn-sm" type="button" @click="openAnnotator(annotatingEntry)">
-            重试加载
-          </button>
-        </div>
-        <AnnotationCanvas
-          v-else-if="annotatorImageUrl"
-          :image-url="annotatorImageUrl"
-          :image-width="annotatingEntry.width"
-          :image-height="annotatingEntry.height"
-          :default-format="defaultExportFormat"
-          :busy="annotatorBusy"
-          @copy="handleAnnotatorCopy"
-          @save="handleAnnotatorSave"
-          @pin="handleAnnotatorPin"
-          @close="closeAnnotator()"
-        />
-      </div>
-    </div>
   </div>
 
   <SettingsPanel

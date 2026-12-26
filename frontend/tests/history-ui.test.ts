@@ -8,16 +8,19 @@ import {
   formatTimestamp,
 } from '../src/lib/history-model';
 import {
-  LIGHTBOX_MAX_ZOOM,
-  LIGHTBOX_MIN_ZOOM,
-  clampLightboxZoom,
   formatThemeModeLabel,
   getThemeModeIcon,
   isInteractiveTitlebarTarget,
+} from '../src/views/HistoryView.vue';
+import {
+  LIGHTBOX_MAX_ZOOM,
+  LIGHTBOX_MIN_ZOOM,
+  clampLightboxZoom,
+  parseQueryId,
   resolveAdjacentPreviewId,
   resolvePreviewIdAfterDelete,
   stepLightboxZoom,
-} from '../src/views/HistoryView.vue';
+} from '../src/views/PreviewView.vue';
 import { formatFriendlyScrollError } from '../src/views/ScrollView.vue';
 import type { HistoryEntry } from '../src/types/sniplet';
 
@@ -89,7 +92,7 @@ describe('history-model', () => {
   });
 });
 
-describe('history lightbox, theme & titlebar helpers', () => {
+describe('standalone preview window, theme & titlebar helpers', () => {
   it('clampLightboxZoom and stepLightboxZoom clamp within valid zoom bounds', () => {
     expect(clampLightboxZoom(1)).toBe(1);
     expect(clampLightboxZoom(0.01)).toBe(LIGHTBOX_MIN_ZOOM);
@@ -120,6 +123,13 @@ describe('history lightbox, theme & titlebar helpers', () => {
     expect(resolvePreviewIdAfterDelete(list, 'entry-1')).toBe('entry-2');
     expect(resolvePreviewIdAfterDelete(makeEntries(1), 'entry-1')).toBeNull();
     expect(resolvePreviewIdAfterDelete(list, 'missing')).toBeNull();
+  });
+
+  it('parseQueryId extracts trimmed entry id from URL query string', () => {
+    expect(parseQueryId('?id=abc-123')).toBe('abc-123');
+    expect(parseQueryId('?foo=1&id=%20hist-42%20')).toBe('hist-42');
+    expect(parseQueryId('?id=')).toBeNull();
+    expect(parseQueryId('')).toBeNull();
   });
 
   it('isInteractiveTitlebarTarget distinguishes interactive elements from drag regions', () => {

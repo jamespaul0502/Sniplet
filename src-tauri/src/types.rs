@@ -109,6 +109,10 @@ pub enum AnnotationOp {
         width: u32,
         height: u32,
         block_size: u32,
+        #[serde(default)]
+        points: Vec<(f32, f32)>,
+        #[serde(default)]
+        brush_size: u32,
     },
     Blur {
         x: i32,
@@ -116,6 +120,10 @@ pub enum AnnotationOp {
         width: u32,
         height: u32,
         radius: u32,
+        #[serde(default)]
+        points: Vec<(f32, f32)>,
+        #[serde(default)]
+        brush_size: u32,
     },
 }
 
