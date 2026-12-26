@@ -302,6 +302,15 @@ fn default_scroll_max_frames() -> u32 {
     30
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -329,6 +338,8 @@ pub struct AppSettings {
     pub scroll_frame_delay_ms: u64,
     #[serde(default = "default_scroll_max_frames")]
     pub scroll_max_frames: u32,
+    #[serde(default)]
+    pub theme: ThemeMode,
 }
 
 impl Default for AppSettings {
@@ -346,6 +357,7 @@ impl Default for AppSettings {
             pin_default_opacity: default_pin_default_opacity(),
             scroll_frame_delay_ms: default_scroll_frame_delay_ms(),
             scroll_max_frames: default_scroll_max_frames(),
+            theme: ThemeMode::System,
         }
     }
 }

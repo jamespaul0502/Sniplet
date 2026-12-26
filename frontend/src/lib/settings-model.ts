@@ -1,4 +1,4 @@
-import type { AppSettings, HotkeyActionKey } from '../types/sniplet';
+import type { AppSettings, ExportFormat, HotkeyActionKey, ThemeMode } from '../types/sniplet';
 
 export const HOTKEY_ACTION_ORDER: readonly HotkeyActionKey[] = [
   'capture_region',
@@ -14,8 +14,18 @@ export const HOTKEY_ACTION_LABELS: Record<HotkeyActionKey, string> = {
   open_history: '打开主窗口 / 历史记录',
 };
 
+export const THEME_MODES: readonly ThemeMode[] = ['system', 'light', 'dark'];
+
+export function normalizeThemeMode(raw: unknown): ThemeMode {
+  if (raw === 'light' || raw === 'dark' || raw === 'system') {
+    return raw;
+  }
+  return 'system';
+}
+
 export function createDefaultSettings(): AppSettings {
   return {
+    theme: 'system',
     shortcuts: {
       capture_region: 'F1',
       capture_fullscreen: 'Ctrl+Alt+F',
@@ -33,6 +43,72 @@ export function createDefaultSettings(): AppSettings {
     pin_default_opacity: 100,
     scroll_frame_delay_ms: 220,
     scroll_max_frames: 30,
+  };
+}
+
+export const defaultSettings = createDefaultSettings;
+
+function clampInt(val: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+export function normalizeSettings(raw?: Partial<AppSettings> | null): AppSettings {
+  const base = createDefaultSettings();
+  if (!raw || typeof raw !== 'object') {
+    return base;
+  }
+  const fmt = raw.default_export_format;
+  const exportFormat: ExportFormat =
+    fmt === 'png' || fmt === 'jpeg' || fmt === 'bmp' ? fmt : base.default_export_format;
+
+  return {
+    theme: normalizeThemeMode(raw.theme),
+    shortcuts: {
+      capture_region:
+        typeof raw.shortcuts?.capture_region === 'string'
+          ? raw.shortcuts.capture_region
+          : base.shortcuts.capture_region,
+      capture_fullscreen:
+        typeof raw.shortcuts?.capture_fullscreen === 'string'
+          ? raw.shortcuts.capture_fullscreen
+          : base.shortcuts.capture_fullscreen,
+      capture_scroll:
+        typeof raw.shortcuts?.capture_scroll === 'string'
+          ? raw.shortcuts.capture_scroll
+          : base.shortcuts.capture_scroll,
+      open_history:
+        typeof raw.shortcuts?.open_history === 'string'
+          ? raw.shortcuts.open_history
+          : base.shortcuts.open_history,
+    },
+    default_save_dir:
+      typeof raw.default_save_dir === 'string' ? raw.default_save_dir : base.default_save_dir,
+    history_dir: typeof raw.history_dir === 'string' ? raw.history_dir : base.history_dir,
+    launch_at_startup:
+      typeof raw.launch_at_startup === 'boolean'
+        ? raw.launch_at_startup
+        : base.launch_at_startup,
+    default_export_format: exportFormat,
+    jpeg_quality: clampInt(raw.jpeg_quality, base.jpeg_quality, 50, 100),
+    quick_save_without_dialog:
+      typeof raw.quick_save_without_dialog === 'boolean'
+        ? raw.quick_save_without_dialog
+        : base.quick_save_without_dialog,
+    hide_main_on_capture:
+      typeof raw.hide_main_on_capture === 'boolean'
+        ? raw.hide_main_on_capture
+        : base.hide_main_on_capture,
+    history_max_items: clampInt(raw.history_max_items, base.history_max_items, 10, 200),
+    pin_default_opacity: clampInt(raw.pin_default_opacity, base.pin_default_opacity, 30, 100),
+    scroll_frame_delay_ms: clampInt(
+      raw.scroll_frame_delay_ms,
+      base.scroll_frame_delay_ms,
+      100,
+      1000,
+    ),
+    scroll_max_frames: clampInt(raw.scroll_max_frames, base.scroll_max_frames, 5, 100),
   };
 }
 
@@ -319,6 +395,14 @@ export function validateSettingsDraft(settings: AppSettings): string | null {
       return `快捷键 ${normalized} 冲突：“${HOTKEY_ACTION_LABELS[existing]}”与“${HOTKEY_ACTION_LABELS[action]}”不能重复`;
     }
     seen.set(normalized, action);
+  }
+
+  if (
+    settings.theme !== 'system' &&
+    settings.theme !== 'light' &&
+    settings.theme !== 'dark'
+  ) {
+    return '外观主题无效';
   }
 
   if (

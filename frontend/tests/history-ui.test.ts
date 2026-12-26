@@ -11,6 +11,8 @@ import {
   LIGHTBOX_MAX_ZOOM,
   LIGHTBOX_MIN_ZOOM,
   clampLightboxZoom,
+  formatThemeModeLabel,
+  getThemeModeIcon,
   isInteractiveTitlebarTarget,
   resolveAdjacentPreviewId,
   resolvePreviewIdAfterDelete,
@@ -87,7 +89,7 @@ describe('history-model', () => {
   });
 });
 
-describe('history lightbox & titlebar helpers', () => {
+describe('history lightbox, theme & titlebar helpers', () => {
   it('clampLightboxZoom and stepLightboxZoom clamp within valid zoom bounds', () => {
     expect(clampLightboxZoom(1)).toBe(1);
     expect(clampLightboxZoom(0.01)).toBe(LIGHTBOX_MIN_ZOOM);
@@ -101,7 +103,7 @@ describe('history lightbox & titlebar helpers', () => {
   });
 
   it('resolveAdjacentPreviewId navigates prev/next and stops at boundaries', () => {
-    const list = makeEntries(3); // entry-3, entry-2, entry-1
+    const list = makeEntries(3);
     expect(resolveAdjacentPreviewId(list, 'entry-3', -1)).toBeNull();
     expect(resolveAdjacentPreviewId(list, 'entry-3', 1)).toBe('entry-2');
     expect(resolveAdjacentPreviewId(list, 'entry-2', -1)).toBe('entry-3');
@@ -112,7 +114,7 @@ describe('history lightbox & titlebar helpers', () => {
   });
 
   it('resolvePreviewIdAfterDelete advances to neighbor or closes when empty', () => {
-    const list = makeEntries(3); // entry-3, entry-2, entry-1
+    const list = makeEntries(3);
     expect(resolvePreviewIdAfterDelete(list, 'entry-3')).toBe('entry-2');
     expect(resolvePreviewIdAfterDelete(list, 'entry-2')).toBe('entry-1');
     expect(resolvePreviewIdAfterDelete(list, 'entry-1')).toBe('entry-2');
@@ -131,6 +133,16 @@ describe('history lightbox & titlebar helpers', () => {
     expect(isInteractiveTitlebarTarget(buttonLike)).toBe(true);
     expect(isInteractiveTitlebarTarget(headerDivLike)).toBe(false);
     expect(isInteractiveTitlebarTarget(null)).toBe(false);
+  });
+
+  it('formatThemeModeLabel and getThemeModeIcon map all ThemeMode values', () => {
+    expect(formatThemeModeLabel('system')).toBe('跟随系统');
+    expect(formatThemeModeLabel('light')).toBe('浅色');
+    expect(formatThemeModeLabel('dark')).toBe('深色');
+
+    expect(getThemeModeIcon('system')).toBe('monitor');
+    expect(getThemeModeIcon('light')).toBe('sun');
+    expect(getThemeModeIcon('dark')).toBe('moon');
   });
 });
 

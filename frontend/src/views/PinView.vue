@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import AppleIcon from '../components/AppleIcon.vue';
 import {
   closePinWindow,
   copyPinImage,
@@ -197,7 +198,7 @@ onBeforeUnmount(() => {
       @pointerdown="onImagePointerDown"
       @dblclick="handleClose"
     />
-    <div id="pin-toolbar" class="pin-toolbar">
+    <div id="pin-toolbar" class="pin-toolbar liquid-glass">
       <input
         id="pin-opacity"
         v-model.number="opacityPercent"
@@ -205,18 +206,38 @@ onBeforeUnmount(() => {
         type="range"
         min="30"
         max="100"
-        title="透明度"
+        :title="`不透明度 ${opacityPercent}%`"
+        aria-label="不透明度"
       />
-      <button id="pin-copy" class="btn btn-sm" type="button" @click="handleCopy">复制</button>
-      <button id="pin-save" class="btn btn-sm" type="button" @click="handleSave">保存</button>
+      <button
+        id="pin-copy"
+        class="btn btn-sm btn-icon pin-action-btn"
+        type="button"
+        title="复制贴图"
+        aria-label="复制贴图"
+        @click="handleCopy"
+      >
+        <AppleIcon name="copy" :size="14" />
+      </button>
+      <button
+        id="pin-save"
+        class="btn btn-sm btn-icon pin-action-btn"
+        type="button"
+        title="保存贴图"
+        aria-label="保存贴图"
+        @click="handleSave"
+      >
+        <AppleIcon name="save" :size="14" />
+      </button>
       <button
         id="pin-close"
-        class="btn btn-sm btn-danger"
+        class="btn btn-sm btn-icon btn-danger pin-action-btn"
         type="button"
         title="关闭贴图 (Esc)"
+        aria-label="关闭贴图"
         @click="onCloseClick"
       >
-        ×
+        <AppleIcon name="close" :size="14" />
       </button>
     </div>
     <div
@@ -225,8 +246,76 @@ onBeforeUnmount(() => {
       title="拖拽缩放"
       @pointerdown="onResizePointerDown"
     />
-    <div id="pin-toast" class="pin-toast" :class="{ visible: toastVisible }" role="status">
+    <div id="pin-toast" class="pin-toast liquid-glass" :class="{ visible: toastVisible }" role="status">
       {{ toastMessage }}
     </div>
   </div>
 </template>
+
+<style scoped>
+.pin-container {
+  border: 1px solid var(--color-border-strong, rgba(255, 255, 255, 0.18));
+  background: transparent;
+}
+
+.pin-toolbar {
+  top: 8px;
+  right: 8px;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: 9999px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  transition: opacity 0.16s cubic-bezier(0.22, 1, 0.36, 1), transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+  transform: translateY(-2px);
+}
+
+.pin-container:hover .pin-toolbar {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.pin-opacity-range {
+  width: 68px;
+  height: 4px;
+  accent-color: var(--color-apple-blue, #0066cc);
+  cursor: pointer;
+}
+
+.pin-action-btn {
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+  padding: 0;
+  border-radius: 9999px;
+}
+
+.pin-action-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.pin-resize-handle {
+  width: 14px;
+  height: 14px;
+  opacity: 0;
+  transition: opacity 0.16s ease;
+  background: linear-gradient(135deg, transparent 55%, var(--color-apple-blue, #0066cc) 55%);
+}
+
+.pin-container:hover .pin-resize-handle {
+  opacity: 0.72;
+}
+
+.pin-toast {
+  border-radius: 9999px;
+  padding: 5px 12px;
+  font-size: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pin-toolbar,
+  .pin-resize-handle {
+    transition: opacity 160ms ease !important;
+    transform: none !important;
+  }
+}
+</style>

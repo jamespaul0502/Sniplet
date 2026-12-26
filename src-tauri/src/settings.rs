@@ -8,7 +8,7 @@ use winreg::RegKey;
 
 pub use crate::types::{
     default_history_dir_path, default_save_dir_path, ActionHotkeyStatus, AppSettings,
-    HotkeyAction, HotkeySpec, ShortcutsConfig, SnipletError, UpdateSettingsResponse,
+    HotkeyAction, HotkeySpec, ShortcutsConfig, SnipletError, ThemeMode, UpdateSettingsResponse,
 };
 
 const MOD_ALT: u32 = 0x0001;
@@ -478,6 +478,27 @@ mod tests {
         assert_eq!(s.jpeg_quality, 50);
         assert_eq!(s.history_max_items, 200);
         assert_eq!(s.pin_default_opacity, 30);
+        assert_eq!(s.theme, ThemeMode::System);
+    }
+
+    #[test]
+    fn settings_store_theme_mode_roundtrips_and_defaults_backward_compat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+
+        // Legacy settings.json without `theme` field defaults to System.
+        std::fs::write(&path, r#"{"jpeg_quality": 90}"#).unwrap();
+        let store = SettingsStore::new(path.clone()).unwrap();
+        assert_eq!(store.get().theme, ThemeMode::System);
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::System] {
+            let mut next = store.get();
+            next.theme = mode;
+            let saved = store.save(&next).unwrap();
+            assert_eq!(saved.theme, mode);
+            let reloaded = SettingsStore::new(path.clone()).unwrap();
+            assert_eq!(reloaded.get().theme, mode);
+        }
     }
 
     #[test]

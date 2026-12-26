@@ -49,7 +49,6 @@ export function formatFriendlyScrollError(err: unknown): string {
     return '滚动截图发生未知错误，请重试。';
   }
 
-  // Avoid duplicate prefixes if backend already returned a Chinese message
   const cleaned = raw.replace(/^(错误|拼接失败|启动失败)\s*[:：]\s*/u, '');
   if (/[\u4e00-\u9fa5]/.test(cleaned)) {
     return cleaned;
@@ -61,6 +60,7 @@ export function formatFriendlyScrollError(err: unknown): string {
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import AppleIcon from '../components/AppleIcon.vue';
 import {
   closeScrollHud,
   exportScrollResult,
@@ -351,20 +351,23 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="scroll-hud">
+  <div class="scroll-hud liquid-glass">
     <div
       class="scroll-hud-row scroll-hud-header"
       data-tauri-drag-region
       @pointerdown="onDragTitlePointerDown"
     >
-      <div id="scroll-drag-title" class="scroll-hud-title" data-tauri-drag-region>
-        滚动长截图控制栏
+      <div class="scroll-hud-title-wrap" data-tauri-drag-region>
+        <AppleIcon name="scroll" :size="15" />
+        <div id="scroll-drag-title" class="scroll-hud-title" data-tauri-drag-region>
+          滚动长截图
+        </div>
       </div>
       <div id="scroll-status-text" :class="statusBadgeClass">{{ statusText }}</div>
     </div>
 
     <div id="scroll-region-row" class="scroll-region-inputs">
-      <span class="scroll-region-label">区域</span>
+      <span class="scroll-region-label">选区</span>
       <label class="scroll-num-field">X <input id="reg-x" v-model.number="regX" type="number" :disabled="active" /></label>
       <label class="scroll-num-field">Y <input id="reg-y" v-model.number="regY" type="number" :disabled="active" /></label>
       <label class="scroll-num-field">W <input id="reg-w" v-model.number="regW" type="number" :disabled="active" /></label>
@@ -376,7 +379,8 @@ onBeforeUnmount(() => {
         :disabled="active"
         @click="handleReselect"
       >
-        框选区域
+        <AppleIcon name="crop" :size="13" />
+        <span>框选区域</span>
       </button>
     </div>
 
@@ -392,7 +396,7 @@ onBeforeUnmount(() => {
       <div class="scroll-btn-group">
         <button
           id="btn-scroll-begin"
-          class="btn btn-sm btn-primary"
+          class="btn btn-sm btn-primary btn-pill"
           type="button"
           :disabled="active"
           @click="handleBegin"
@@ -401,7 +405,7 @@ onBeforeUnmount(() => {
         </button>
         <button
           id="btn-scroll-stop"
-          class="btn btn-sm btn-danger"
+          class="btn btn-sm btn-danger btn-pill"
           type="button"
           :disabled="!active"
           @click="handleStop"
@@ -417,7 +421,8 @@ onBeforeUnmount(() => {
           :disabled="active || !hasResult"
           @click="handleCopy"
         >
-          复制
+          <AppleIcon name="copy" :size="13" />
+          <span>复制</span>
         </button>
         <button
           id="btn-scroll-save"
@@ -426,7 +431,8 @@ onBeforeUnmount(() => {
           :disabled="active || !hasResult"
           @click="handleSave"
         >
-          保存
+          <AppleIcon name="save" :size="13" />
+          <span>保存</span>
         </button>
         <button
           id="btn-scroll-pin"
@@ -435,15 +441,29 @@ onBeforeUnmount(() => {
           :disabled="active || !hasResult"
           @click="handlePin"
         >
-          贴图
+          <AppleIcon name="pin" :size="13" />
+          <span>贴图</span>
         </button>
-        <button id="btn-scroll-close" class="btn btn-sm" type="button" @click="handleClose">
-          关闭
+        <button
+          id="btn-scroll-close"
+          class="btn btn-sm btn-ghost"
+          type="button"
+          title="关闭滚动控制栏"
+          @click="handleClose"
+        >
+          <AppleIcon name="close" :size="13" />
+          <span>关闭</span>
         </button>
       </div>
     </div>
   </div>
-  <div id="toast" class="toast" :class="{ visible: toastVisible }" role="status" aria-live="polite">
+  <div
+    id="toast"
+    class="toast liquid-glass-elevated"
+    :class="{ visible: toastVisible }"
+    role="status"
+    aria-live="polite"
+  >
     {{ toastMessage }}
   </div>
 </template>

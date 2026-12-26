@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import AppleIcon from './AppleIcon.vue';
 import {
   AnnotationState,
   drawOpSelectionOverlay,
@@ -17,6 +18,7 @@ import type {
   BackendAnnotationOp,
   EditorTool,
   ExportFormat,
+  IconName,
   Point,
 } from '../types/sniplet';
 
@@ -41,14 +43,14 @@ const emit = defineEmits<{
   (e: 'close'): void;
 }>();
 
-const TOOLS: Array<{ kind: EditorTool; label: string }> = [
-  { kind: 'select', label: '选择' },
-  { kind: 'rect', label: '矩形' },
-  { kind: 'arrow', label: '箭头' },
-  { kind: 'brush', label: '画笔' },
-  { kind: 'text', label: '文字' },
-  { kind: 'mosaic', label: '马赛克' },
-  { kind: 'blur', label: '模糊' },
+const TOOLS: Array<{ kind: EditorTool; icon: IconName; label: string }> = [
+  { kind: 'select', icon: 'select', label: '选择与调整' },
+  { kind: 'rect', icon: 'rect', label: '矩形' },
+  { kind: 'arrow', icon: 'arrow', label: '箭头' },
+  { kind: 'brush', icon: 'brush', label: '画笔' },
+  { kind: 'text', icon: 'text', label: '文字' },
+  { kind: 'mosaic', icon: 'mosaic', label: '马赛克' },
+  { kind: 'blur', icon: 'blur', label: '模糊' },
 ];
 
 const COLORS: Array<{ hex: string; label: string }> = [
@@ -695,92 +697,145 @@ onBeforeUnmount(() => {
       />
     </div>
 
-    <div class="annot-canvas-toolbar" role="toolbar" aria-label="历史标注工具栏">
-      <button
-        v-for="tool in TOOLS"
-        :key="tool.kind"
-        class="btn btn-sm"
-        :class="{ active: activeTool === tool.kind }"
-        :data-tool="tool.kind"
-        type="button"
-        :disabled="busy"
-        :title="tool.label"
-        @click="activeTool = tool.kind"
-      >
-        {{ tool.label }}
-      </button>
+    <div class="annot-canvas-toolbar-wrap">
+      <div class="annot-canvas-toolbar liquid-glass" role="toolbar" aria-label="历史标注工具栏">
+        <div class="annot-group">
+          <button
+            v-for="tool in TOOLS"
+            :key="tool.kind"
+            class="btn btn-sm btn-icon"
+            :class="{ active: activeTool === tool.kind }"
+            :data-tool="tool.kind"
+            type="button"
+            :disabled="busy"
+            :title="tool.label"
+            :aria-label="tool.label"
+            @click="activeTool = tool.kind"
+          >
+            <AppleIcon :name="tool.icon" :size="15" />
+          </button>
+        </div>
 
-      <span class="toolbar-sep" />
-      <button
-        v-for="c in COLORS"
-        :key="c.hex"
-        class="color-swatch"
-        :class="{ active: activeColorHex === c.hex }"
-        :data-color="c.hex"
-        :style="{ background: c.hex }"
-        type="button"
-        :disabled="busy"
-        :aria-label="c.label"
-        @click="activeColorHex = c.hex"
-      />
+        <span class="toolbar-sep" />
+        <div class="annot-swatches">
+          <button
+            v-for="c in COLORS"
+            :key="c.hex"
+            class="color-swatch"
+            :class="{ active: activeColorHex === c.hex }"
+            :data-color="c.hex"
+            :style="{ background: c.hex }"
+            type="button"
+            :disabled="busy"
+            :title="c.label"
+            :aria-label="c.label"
+            @click="activeColorHex = c.hex"
+          />
+        </div>
 
-      <select
-        v-model.number="strokeWidth"
-        class="toolbar-select"
-        aria-label="线宽"
-        :disabled="busy"
-      >
-        <option :value="2">细 (2px)</option>
-        <option :value="4">中 (4px)</option>
-        <option :value="8">粗 (8px)</option>
-      </select>
+        <select
+          v-model.number="strokeWidth"
+          class="toolbar-select"
+          aria-label="线宽"
+          title="线宽"
+          :disabled="busy"
+        >
+          <option :value="2">细</option>
+          <option :value="4">中</option>
+          <option :value="8">粗</option>
+        </select>
 
-      <span class="toolbar-sep" />
-      <button class="btn btn-sm" type="button" :disabled="busy || !canUndo" @click="handleUndo">
-        撤销
-      </button>
-      <button class="btn btn-sm" type="button" :disabled="busy || !canRedo" @click="handleRedo">
-        重做
-      </button>
-      <button
-        v-if="hasSelection"
-        class="btn btn-sm btn-danger"
-        type="button"
-        :disabled="busy"
-        title="删除选中标注 (Delete)"
-        @click="handleDeleteSelected"
-      >
-        删除
-      </button>
+        <span class="toolbar-sep" />
+        <div class="annot-group">
+          <button
+            class="btn btn-sm btn-icon"
+            type="button"
+            title="撤销 (Ctrl+Z)"
+            aria-label="撤销"
+            :disabled="busy || !canUndo"
+            @click="handleUndo"
+          >
+            <AppleIcon name="undo" :size="15" />
+          </button>
+          <button
+            class="btn btn-sm btn-icon"
+            type="button"
+            title="重做 (Ctrl+Y)"
+            aria-label="重做"
+            :disabled="busy || !canRedo"
+            @click="handleRedo"
+          >
+            <AppleIcon name="redo" :size="15" />
+          </button>
+          <button
+            v-if="hasSelection"
+            class="btn btn-sm btn-icon btn-danger"
+            type="button"
+            :disabled="busy"
+            title="删除选中标注 (Delete)"
+            aria-label="删除选中标注"
+            @click="handleDeleteSelected"
+          >
+            <AppleIcon name="trash" :size="15" />
+          </button>
+        </div>
 
-      <span class="toolbar-sep" />
-      <select
-        v-model="exportFormat"
-        class="toolbar-select"
-        aria-label="保存格式"
-        :disabled="busy"
-      >
-        <option value="png">PNG</option>
-        <option value="jpeg">JPEG</option>
-        <option value="bmp">BMP</option>
-      </select>
-      <button class="btn btn-sm" type="button" :disabled="busy || !imageLoaded" @click="handlePin">
-        贴图
-      </button>
-      <button class="btn btn-sm" type="button" :disabled="busy || !imageLoaded" @click="handleSave">
-        保存
-      </button>
-      <button
-        class="btn btn-sm btn-success"
-        type="button"
-        :disabled="busy || !imageLoaded"
-        @click="handleCopy"
-      >
-        复制
-      </button>
-      <button class="btn btn-sm btn-danger" type="button" :disabled="busy" @click="handleClose">
-        关闭
-      </button>
+        <span class="toolbar-sep" />
+        <select
+          v-model="exportFormat"
+          class="toolbar-select"
+          aria-label="保存格式"
+          title="保存格式"
+          :disabled="busy"
+        >
+          <option value="png">PNG</option>
+          <option value="jpeg">JPEG</option>
+          <option value="bmp">BMP</option>
+        </select>
+
+        <div class="annot-group">
+          <button
+            class="btn btn-sm"
+            type="button"
+            title="置顶贴图"
+            :disabled="busy || !imageLoaded"
+            @click="handlePin"
+          >
+            <AppleIcon name="pin" :size="14" />
+            <span>贴图</span>
+          </button>
+          <button
+            class="btn btn-sm"
+            type="button"
+            title="保存图片"
+            :disabled="busy || !imageLoaded"
+            @click="handleSave"
+          >
+            <AppleIcon name="save" :size="14" />
+            <span>保存</span>
+          </button>
+          <button
+            class="btn btn-sm btn-primary"
+            type="button"
+            title="复制到剪贴板 (Enter)"
+            :disabled="busy || !imageLoaded"
+            @click="handleCopy"
+          >
+            <AppleIcon name="copy" :size="14" />
+            <span>复制</span>
+          </button>
+          <button
+            class="btn btn-sm btn-icon btn-danger"
+            type="button"
+            title="关闭 (Esc)"
+            aria-label="关闭"
+            :disabled="busy"
+            @click="handleClose"
+          >
+            <AppleIcon name="close" :size="15" />
+          </button>
+        </div>
+      </div>
     </div>
   </div>
 </template>
@@ -792,7 +847,7 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 100%;
   min-height: 0;
-  background: #0d1118;
+  background: var(--color-canvas, #f5f5f7);
   overflow: hidden;
 }
 
@@ -803,12 +858,12 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 12px;
+  padding: 16px;
   overflow: hidden;
 }
 
 .annot-canvas-loading {
-  color: var(--text-secondary, #94a3b8);
+  color: var(--color-ink-secondary, #6e6e73);
   font-size: 13px;
 }
 
@@ -816,9 +871,9 @@ onBeforeUnmount(() => {
   display: block;
   max-width: 100%;
   max-height: 100%;
-  border-radius: 4px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+  border-radius: 10px;
+  border: 1px solid var(--color-border-strong, rgba(0, 0, 0, 0.14));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
   touch-action: none;
 }
 
@@ -826,16 +881,49 @@ onBeforeUnmount(() => {
   position: absolute;
 }
 
-.annot-canvas-toolbar {
+.annot-canvas-toolbar-wrap {
   flex-shrink: 0;
   display: flex;
+  justify-content: center;
+  padding: 0 16px 14px;
+}
+
+.annot-canvas-toolbar {
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-wrap: wrap;
   gap: 6px;
-  padding: 10px 14px;
-  background: rgba(20, 25, 36, 0.96);
-  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  padding: 6px 10px;
+  border-radius: 14px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16);
+}
+
+.annot-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.annot-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 2px;
+}
+
+.annot-canvas-toolbar .btn {
+  border-radius: 9px;
+}
+
+.annot-canvas-toolbar .btn-icon {
+  width: 30px;
+  height: 28px;
+  padding: 0;
+}
+
+.annot-canvas-toolbar .btn:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .hidden {

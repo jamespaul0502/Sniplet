@@ -150,6 +150,46 @@ export interface ScrollCaptureStatus {
 
 export type ExportFormat = 'png' | 'jpeg' | 'bmp';
 
+export type ThemeMode = 'system' | 'light' | 'dark';
+
+export type IconName =
+  | 'select'
+  | 'rect'
+  | 'arrow'
+  | 'brush'
+  | 'text'
+  | 'mosaic'
+  | 'blur'
+  | 'undo'
+  | 'redo'
+  | 'pin'
+  | 'save'
+  | 'copy'
+  | 'close'
+  | 'trash'
+  | 'crop'
+  | 'fullscreen'
+  | 'scroll'
+  | 'refresh'
+  | 'settings'
+  | 'eye'
+  | 'eye-off'
+  | 'sun'
+  | 'moon'
+  | 'monitor'
+  | 'minimize'
+  | 'maximize'
+  | 'restore'
+  | 'zoom-in'
+  | 'zoom-out'
+  | 'fit'
+  | 'chevron-left'
+  | 'chevron-right'
+  | 'check'
+  | 'folder'
+  | 'keyboard'
+  | 'power';
+
 export type ScrollExportAction = 'copy' | 'save' | 'pin';
 
 export interface TauriErrorLike {
@@ -171,6 +211,7 @@ export interface ShortcutsConfig {
 }
 
 export interface AppSettings {
+  theme: ThemeMode;
   shortcuts: ShortcutsConfig;
   default_save_dir: string;
   history_dir: string;

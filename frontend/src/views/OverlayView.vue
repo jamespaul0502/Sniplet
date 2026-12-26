@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import AppleIcon from '../components/AppleIcon.vue';
 import {
   copyAnnotatedToClipboard,
   getActiveCaptureSession,
@@ -36,19 +37,20 @@ import type {
   CaptureSessionPayload,
   EditorTool,
   ExportFormat,
+  IconName,
   Point,
   Rect,
   TauriErrorLike,
 } from '../types/sniplet';
 
-const TOOLS: Array<{ kind: EditorTool; label: string }> = [
-  { kind: 'select', label: '选择' },
-  { kind: 'rect', label: '矩形' },
-  { kind: 'arrow', label: '箭头' },
-  { kind: 'brush', label: '画笔' },
-  { kind: 'text', label: '文字' },
-  { kind: 'mosaic', label: '马赛克' },
-  { kind: 'blur', label: '模糊' },
+const TOOLS: Array<{ kind: EditorTool; icon: IconName; label: string }> = [
+  { kind: 'select', icon: 'select', label: '选择与调整' },
+  { kind: 'rect', icon: 'rect', label: '矩形' },
+  { kind: 'arrow', icon: 'arrow', label: '箭头' },
+  { kind: 'brush', icon: 'brush', label: '画笔' },
+  { kind: 'text', icon: 'text', label: '文字' },
+  { kind: 'mosaic', icon: 'mosaic', label: '马赛克' },
+  { kind: 'blur', icon: 'blur', label: '模糊' },
 ];
 
 const COLORS: Array<{ hex: string; label: string }> = [
@@ -1324,7 +1326,7 @@ onBeforeUnmount(() => {
     />
     <div
       id="selection-info"
-      class="selection-info-tag"
+      class="selection-info-tag liquid-glass"
       :class="{ hidden: !selectionInfoVisible }"
       :style="selectionInfoStyle"
     >
@@ -1334,66 +1336,92 @@ onBeforeUnmount(() => {
     <div
       id="overlay-toolbar"
       ref="toolbarRef"
-      class="overlay-toolbar"
+      class="overlay-toolbar liquid-glass"
       :class="{ hidden: !toolbarVisible }"
       :style="toolbarStyle"
       role="toolbar"
       aria-label="标注与导出工具栏"
     >
-      <button
-        v-for="tool in TOOLS"
-        :key="tool.kind"
-        class="btn btn-sm tool-btn"
-        :class="{ active: activeTool === tool.kind }"
-        :data-tool="tool.kind"
-        type="button"
-        :title="tool.label"
-        @click="activeTool = tool.kind"
-      >
-        {{ tool.label }}
-      </button>
+      <div class="overlay-tool-group">
+        <button
+          v-for="tool in TOOLS"
+          :key="tool.kind"
+          class="btn btn-sm btn-icon tool-btn"
+          :class="{ active: activeTool === tool.kind }"
+          :data-tool="tool.kind"
+          type="button"
+          :title="tool.label"
+          :aria-label="tool.label"
+          @click="activeTool = tool.kind"
+        >
+          <AppleIcon :name="tool.icon" :size="15" />
+        </button>
+      </div>
 
       <span class="toolbar-sep" />
-      <button
-        v-for="c in COLORS"
-        :key="c.hex"
-        class="color-swatch"
-        :class="{ active: activeColorHex === c.hex }"
-        :data-color="c.hex"
-        :style="{ background: c.hex }"
-        type="button"
-        :aria-label="c.label"
-        @click="activeColorHex = c.hex"
-      />
+      <div class="overlay-swatch-group">
+        <button
+          v-for="c in COLORS"
+          :key="c.hex"
+          class="color-swatch"
+          :class="{ active: activeColorHex === c.hex }"
+          :data-color="c.hex"
+          :style="{ background: c.hex }"
+          type="button"
+          :title="c.label"
+          :aria-label="c.label"
+          @click="activeColorHex = c.hex"
+        />
+      </div>
 
       <select
         id="stroke-width-select"
         v-model.number="strokeWidth"
         class="toolbar-select"
         aria-label="线宽"
+        title="线宽"
       >
-        <option :value="2">细 (2px)</option>
-        <option :value="4">中 (4px)</option>
-        <option :value="8">粗 (8px)</option>
+        <option :value="2">细</option>
+        <option :value="4">中</option>
+        <option :value="8">粗</option>
       </select>
 
       <span class="toolbar-sep" />
-      <button id="btn-undo" class="btn btn-sm" type="button" :disabled="!canUndo" @click="handleUndo">
-        撤销
-      </button>
-      <button id="btn-redo" class="btn btn-sm" type="button" :disabled="!canRedo" @click="handleRedo">
-        重做
-      </button>
-      <button
-        v-if="hasSelectedOp"
-        id="btn-delete-op"
-        class="btn btn-sm btn-danger"
-        type="button"
-        title="删除选中标注 (Delete)"
-        @click="handleDeleteSelected"
-      >
-        删除
-      </button>
+      <div class="overlay-tool-group">
+        <button
+          id="btn-undo"
+          class="btn btn-sm btn-icon"
+          type="button"
+          title="撤销 (Ctrl+Z)"
+          aria-label="撤销"
+          :disabled="!canUndo"
+          @click="handleUndo"
+        >
+          <AppleIcon name="undo" :size="15" />
+        </button>
+        <button
+          id="btn-redo"
+          class="btn btn-sm btn-icon"
+          type="button"
+          title="重做 (Ctrl+Y)"
+          aria-label="重做"
+          :disabled="!canRedo"
+          @click="handleRedo"
+        >
+          <AppleIcon name="redo" :size="15" />
+        </button>
+        <button
+          v-if="hasSelectedOp"
+          id="btn-delete-op"
+          class="btn btn-sm btn-icon btn-danger"
+          type="button"
+          title="删除选中标注 (Delete)"
+          aria-label="删除选中标注"
+          @click="handleDeleteSelected"
+        >
+          <AppleIcon name="trash" :size="15" />
+        </button>
+      </div>
 
       <span class="toolbar-sep" />
       <select
@@ -1401,29 +1429,77 @@ onBeforeUnmount(() => {
         v-model="exportFormat"
         class="toolbar-select"
         aria-label="保存格式"
+        title="保存格式"
       >
         <option value="png">PNG</option>
         <option value="jpeg">JPEG</option>
         <option value="bmp">BMP</option>
       </select>
-      <button id="btn-pin" class="btn btn-sm" type="button" @click="handlePin">贴图</button>
-      <button id="btn-save" class="btn btn-sm" type="button" @click="handleSave">保存</button>
-      <button id="btn-copy" class="btn btn-sm btn-success" type="button" @click="handleCopy">复制</button>
-      <button id="btn-cancel" class="btn btn-sm btn-danger" type="button" @click="handleCancel">取消</button>
+
+      <div class="overlay-action-group">
+        <button
+          id="btn-pin"
+          class="btn btn-sm"
+          type="button"
+          title="置顶贴图"
+          @click="handlePin"
+        >
+          <AppleIcon name="pin" :size="14" />
+          <span>贴图</span>
+        </button>
+        <button
+          id="btn-save"
+          class="btn btn-sm"
+          type="button"
+          title="保存图片"
+          @click="handleSave"
+        >
+          <AppleIcon name="save" :size="14" />
+          <span>保存</span>
+        </button>
+        <button
+          id="btn-copy"
+          class="btn btn-sm btn-primary"
+          type="button"
+          title="复制到剪贴板 (Enter)"
+          @click="handleCopy"
+        >
+          <AppleIcon name="copy" :size="14" />
+          <span>复制</span>
+        </button>
+        <button
+          id="btn-cancel"
+          class="btn btn-sm btn-icon btn-danger"
+          type="button"
+          title="取消 (Esc)"
+          aria-label="取消"
+          @click="handleCancel"
+        >
+          <AppleIcon name="close" :size="15" />
+        </button>
+      </div>
     </div>
 
     <div
       id="scroll-select-bar"
       ref="scrollBarRef"
-      class="overlay-toolbar"
+      class="overlay-toolbar liquid-glass"
       :class="{ hidden: !scrollBarVisible }"
       :style="scrollBarStyle"
     >
       <button id="btn-scroll-start" class="btn btn-sm btn-primary" type="button" @click="handleStartScroll">
-        开始滚动截图
+        <AppleIcon name="scroll" :size="14" />
+        <span>开始滚动截图</span>
       </button>
-      <button id="btn-scroll-cancel" class="btn btn-sm btn-danger" type="button" @click="handleCancel">
-        取消
+      <button
+        id="btn-scroll-cancel"
+        class="btn btn-sm btn-icon btn-danger"
+        type="button"
+        title="取消 (Esc)"
+        aria-label="取消"
+        @click="handleCancel"
+      >
+        <AppleIcon name="close" :size="15" />
       </button>
     </div>
 
@@ -1431,7 +1507,7 @@ onBeforeUnmount(() => {
       id="text-input-float"
       ref="textInputRef"
       v-model="textInputValue"
-      class="text-input-float"
+      class="text-input-float liquid-glass"
       :class="{ hidden: !textInputVisible }"
       :style="textInputStyle"
       type="text"
@@ -1440,3 +1516,46 @@ onBeforeUnmount(() => {
     />
   </div>
 </template>
+
+<style scoped>
+.overlay-tool-group,
+.overlay-swatch-group,
+.overlay-action-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.overlay-swatch-group {
+  gap: 6px;
+  padding: 0 2px;
+}
+
+.overlay-toolbar {
+  border-radius: 14px;
+  padding: 6px 8px;
+  gap: 6px;
+}
+
+.overlay-toolbar .btn {
+  border-radius: 9px;
+}
+
+.overlay-toolbar .btn-icon {
+  width: 30px;
+  height: 28px;
+  padding: 0;
+}
+
+.overlay-toolbar .btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.selection-info-tag {
+  border-radius: 9999px;
+  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+</style>

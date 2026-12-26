@@ -14,7 +14,8 @@ use tauri::{
 use tauri_plugin_dialog::DialogExt;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
-    DwmFlush, DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DwmFlush, DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, HWND_NOTOPMOST,
@@ -151,6 +152,27 @@ impl Drop for TopmostRestorer {
                 );
             }
         }
+    }
+}
+
+pub(crate) fn apply_win11_rounded_corners_hwnd(raw_hwnd: isize) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    let preference: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            HWND(raw_hwnd as *mut c_void),
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &preference as *const DWM_WINDOW_CORNER_PREFERENCE as *const c_void,
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+    }
+}
+
+pub(crate) fn apply_win11_rounded_corners(window: &tauri::WebviewWindow) {
+    if let Ok(hwnd) = window.hwnd() {
+        apply_win11_rounded_corners_hwnd(hwnd.0 as isize);
     }
 }
 
@@ -552,6 +574,7 @@ fn compute_scroll_hud_bounds(region: RectI32) -> RectI32 {
 
 fn show_scroll_hud_noactivate(window: &tauri::WebviewWindow, bounds: RectI32) {
     set_dwm_transitions_disabled(window, true);
+    apply_win11_rounded_corners(window);
     exclude_window_from_capture(window);
     if let Ok(hwnd) = window.hwnd() {
         let hwnd = HWND(hwnd.0 as *mut c_void);
@@ -652,6 +675,7 @@ pub fn open_scroll_hud(app: &AppHandle, region: Option<RectI32>) -> Result<(), S
         .build()?;
 
     exclude_window_from_capture(&window);
+    apply_win11_rounded_corners(&window);
     window.set_position(Position::Physical(PhysicalPosition::new(bounds.x, bounds.y)))?;
     window.set_size(Size::Physical(PhysicalSize::new(
         bounds.width,

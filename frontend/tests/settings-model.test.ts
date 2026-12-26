@@ -3,6 +3,8 @@ import {
   createDefaultSettings,
   keyboardEventToHotkeyString,
   normalizeHotkeyString,
+  normalizeSettings,
+  normalizeThemeMode,
   validateSettingsDraft,
 } from '../src/lib/settings-model';
 import type { AppSettings } from '../src/types/sniplet';
@@ -31,6 +33,7 @@ describe('settings-model', () => {
     const b = createDefaultSettings();
 
     expect(a).toEqual({
+      theme: 'system',
       shortcuts: {
         capture_region: 'F1',
         capture_fullscreen: 'Ctrl+Alt+F',
@@ -123,6 +126,38 @@ describe('settings-model', () => {
   it('normalizeHotkeyString normalizes PgUp and PgDn aliases', () => {
     expect(normalizeHotkeyString('Ctrl+PgUp')).toBe('Ctrl+PageUp');
     expect(normalizeHotkeyString('Alt+PgDn')).toBe('Alt+PageDown');
+  });
+
+  it('normalizeThemeMode, normalizeSettings, and validateSettingsDraft support system/light/dark themes', () => {
+    expect(normalizeThemeMode('system')).toBe('system');
+    expect(normalizeThemeMode('light')).toBe('light');
+    expect(normalizeThemeMode('dark')).toBe('dark');
+    expect(normalizeThemeMode('sepia')).toBe('system');
+    expect(normalizeThemeMode(undefined)).toBe('system');
+
+    // Legacy settings without `theme` normalize to `'system'`
+    const legacyNormalized = normalizeSettings({
+      jpeg_quality: 120,
+      history_max_items: 2,
+    });
+    expect(legacyNormalized.theme).toBe('system');
+    expect(legacyNormalized.jpeg_quality).toBe(100);
+    expect(legacyNormalized.history_max_items).toBe(10);
+
+    const darkNormalized = normalizeSettings({ theme: 'dark', default_export_format: 'jpeg' });
+    expect(darkNormalized.theme).toBe('dark');
+    expect(darkNormalized.default_export_format).toBe('jpeg');
+    expect(validateSettingsDraft(darkNormalized)).toBeNull();
+
+    for (const validTheme of ['system', 'light', 'dark'] as const) {
+      const draft = createDefaultSettings();
+      draft.theme = validTheme;
+      expect(validateSettingsDraft(draft)).toBeNull();
+    }
+
+    const badTheme = createDefaultSettings();
+    (badTheme as { theme: string }).theme = 'neon';
+    expect(validateSettingsDraft(badTheme)).toMatch(/外观主题/);
   });
 
   it('validateSettingsDraft enforces numeric bounds and integer constraints', () => {

@@ -1,5 +1,5 @@
 <script lang="ts">
-import type { HistoryEntry } from '../types/sniplet';
+import type { HistoryEntry, IconName, ThemeMode } from '../types/sniplet';
 
 export const LIGHTBOX_MIN_ZOOM = 0.1;
 export const LIGHTBOX_MAX_ZOOM = 8;
@@ -56,14 +56,38 @@ export function isInteractiveTitlebarTarget(target: EventTarget | null): boolean
     ),
   );
 }
+
+export function formatThemeModeLabel(mode: ThemeMode): string {
+  switch (mode) {
+    case 'light':
+      return '浅色';
+    case 'dark':
+      return '深色';
+    default:
+      return '跟随系统';
+  }
+}
+
+export function getThemeModeIcon(mode: ThemeMode): IconName {
+  switch (mode) {
+    case 'light':
+      return 'sun';
+    case 'dark':
+      return 'moon';
+    default:
+      return 'monitor';
+  }
+}
 </script>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 import AnnotationCanvas from '../components/AnnotationCanvas.vue';
+import AppleIcon from '../components/AppleIcon.vue';
 import SettingsPanel from '../components/SettingsPanel.vue';
 import { formatSourceLabel, formatTimestamp } from '../lib/history-model';
-import { createDefaultSettings } from '../lib/settings-model';
+import { createDefaultSettings, normalizeThemeMode } from '../lib/settings-model';
+import { applyThemeMode, nextThemeMode, useTheme } from '../lib/theme';
 import {
   copyHistoryItem,
   deleteHistoryItem,
@@ -103,6 +127,8 @@ const FILTER_TABS: Array<{ source: HistorySource; label: string }> = [
 
 const MAX_FULL_IMAGE_CACHE = 6;
 
+const { themeMode } = useTheme();
+
 const entries = ref<HistoryEntry[]>([]);
 const activeSource = ref<HistorySource>('all');
 const thumbMap = reactive<Record<string, string>>({});
@@ -117,6 +143,7 @@ const historyMaxItems = ref(50);
 const hideMainOnCapture = ref(true);
 const defaultExportFormat = ref<ExportFormat>('png');
 const updatingHideMain = ref(false);
+const updatingTheme = ref(false);
 const isWindowMaximized = ref(false);
 
 const toastMessage = ref('');
@@ -163,9 +190,12 @@ const totalCount = computed(() => entries.value.length);
 
 const shortcutDisplayText = computed(() => activeRegionShortcut.value || '未绑定');
 
+const currentThemeIcon = computed(() => getThemeModeIcon(themeMode.value));
+const currentThemeLabel = computed(() => formatThemeModeLabel(themeMode.value));
+
 const trayStatusText = computed(() => {
-  if (!lifecycle.value) return '托盘检测中...';
-  return lifecycle.value.tray_created ? '系统托盘已就绪' : '托盘未就绪';
+  if (!lifecycle.value) return '托盘检测中';
+  return lifecycle.value.tray_created ? '托盘已就绪' : '托盘未就绪';
 });
 
 const trayStatusClass = computed(() => {
@@ -174,17 +204,15 @@ const trayStatusClass = computed(() => {
 });
 
 const hotkeyStatusText = computed(() => {
-  if (!lifecycle.value) return '快捷键检测中...';
+  if (!lifecycle.value) return '快捷键检测中';
   const shortcut = activeRegionShortcut.value;
   if (!shortcut) {
     return '快捷键未绑定';
   }
   if (lifecycle.value.hotkey_registered) {
-    return lifecycle.value.hotkey_error
-      ? '快捷键(备选)已注册'
-      : `快捷键 ${shortcut} 已注册`;
+    return lifecycle.value.hotkey_error ? '备选快捷键已注册' : `${shortcut} 已就绪`;
   }
-  return `快捷键 ${shortcut} 未注册`;
+  return `${shortcut} 未注册`;
 });
 
 const hotkeyStatusClass = computed(() => {
@@ -350,6 +378,7 @@ function applySettingsSnapshot(settings: AppSettings) {
   currentSettings.value = cloneSettings(settings);
   activeRegionShortcut.value = settings.shortcuts?.capture_region?.trim() || '';
   hideMainOnCapture.value = Boolean(settings.hide_main_on_capture);
+  applyThemeMode(normalizeThemeMode(settings.theme));
   if (
     settings.default_export_format === 'png' ||
     settings.default_export_format === 'jpeg' ||
@@ -406,6 +435,37 @@ async function handleToggleHideMain(e: Event) {
     showToast(`更新设置失败: ${formatError(err)}`);
   } finally {
     updatingHideMain.value = false;
+  }
+}
+
+async function handleCycleTheme() {
+  if (updatingTheme.value) return;
+  const previousMode = themeMode.value;
+  const nextMode = nextThemeMode(previousMode);
+
+  applyThemeMode(nextMode);
+  updatingTheme.value = true;
+  try {
+    let base = currentSettings.value;
+    if (!base) {
+      try {
+        base = await getSettings();
+      } catch {
+        base = createDefaultSettings();
+      }
+    }
+    const updated: AppSettings = {
+      ...cloneSettings(base),
+      theme: nextMode,
+    };
+    const resp = await updateSettings(updated);
+    applySettingsSnapshot(resp.settings);
+    showToast(`外观已切换为「${formatThemeModeLabel(nextMode)}」`);
+  } catch (err) {
+    applyThemeMode(previousMode);
+    showToast(`切换主题失败: ${formatError(err)}`);
+  } finally {
+    updatingTheme.value = false;
   }
 }
 
@@ -774,7 +834,6 @@ async function handleAnnotatorExport(
       showToast('已创建置顶贴图');
     } else if (action === 'save') {
       if (!result) {
-        // User cancelled save dialog without throwing
         return;
       }
       showToast(`已保存: ${result}`);
@@ -808,7 +867,6 @@ function handleAnnotatorPin(ops: BackendAnnotationOp[]) {
 // ---------- Global Keyboard Navigation ----------
 function onWindowKeydown(e: KeyboardEvent) {
   if (annotatingEntry.value) {
-    // AnnotationCanvas handles Esc when mounted; handle Esc while loading or errored
     if (e.key === 'Escape' && (annotatorLoading.value || Boolean(annotatorError.value))) {
       e.preventDefault();
       closeAnnotator();
@@ -890,100 +948,153 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app-shell">
-    <header class="topbar" data-tauri-drag-region @pointerdown="onTitlebarPointerDown">
-      <div class="topbar-main" data-tauri-drag-region>
-        <div class="brand" data-tauri-drag-region>
-          <div class="brand-mark" data-tauri-drag-region>S</div>
-          <div class="brand-text" data-tauri-drag-region>
-            <div class="brand-title" data-tauri-drag-region>Sniplet 截图</div>
-            <div class="brand-sub" data-tauri-drag-region>
-              快捷键 {{ shortcutDisplayText }} · 托盘常驻 · 最多保留 {{ historyMaxItems }} 条历史
+    <header class="topbar liquid-glass" data-tauri-drag-region @pointerdown="onTitlebarPointerDown">
+      <div class="topbar-row-primary" data-tauri-drag-region>
+        <div class="topbar-main" data-tauri-drag-region>
+          <div class="brand" data-tauri-drag-region>
+            <div class="brand-mark" data-tauri-drag-region>S</div>
+            <div class="brand-text" data-tauri-drag-region>
+              <div class="brand-title" data-tauri-drag-region>Sniplet</div>
+              <div class="brand-sub" data-tauri-drag-region>
+                {{ shortcutDisplayText }} · 历史图库
+              </div>
             </div>
+          </div>
+
+          <div
+            id="history-filters"
+            class="segmented-control no-drag"
+            role="tablist"
+            aria-label="截图来源筛选"
+          >
+            <button
+              v-for="tab in FILTER_TABS"
+              :key="tab.source"
+              class="filter-tab"
+              :class="{ active: activeSource === tab.source }"
+              :data-source="tab.source"
+              role="tab"
+              :aria-selected="activeSource === tab.source"
+              type="button"
+              @click="activeSource = tab.source"
+            >
+              {{ tab.label }}
+            </button>
+          </div>
+
+          <div class="action-bar no-drag">
+            <button
+              id="btn-capture-region"
+              class="btn btn-primary btn-pill"
+              type="button"
+              :title="`区域或窗口截图 (${shortcutDisplayText})`"
+              @click="handleRegionCapture"
+            >
+              <AppleIcon name="crop" :size="15" />
+              <span>区域截图</span>
+            </button>
+            <button
+              id="btn-capture-fullscreen"
+              class="btn"
+              type="button"
+              title="截取当前屏幕"
+              @click="handleFullscreenCapture"
+            >
+              <AppleIcon name="fullscreen" :size="15" />
+              <span>全屏</span>
+            </button>
+            <button
+              id="btn-capture-scroll"
+              class="btn"
+              type="button"
+              title="滚动长截图"
+              @click="handleScrollCapture"
+            >
+              <AppleIcon name="scroll" :size="15" />
+              <span>滚动</span>
+            </button>
+
+            <span class="topbar-divider" aria-hidden="true" />
+
+            <button
+              id="btn-theme-cycle"
+              class="btn btn-icon btn-ghost"
+              type="button"
+              :disabled="updatingTheme"
+              :title="`外观主题：${currentThemeLabel}（点击切换）`"
+              :aria-label="`切换外观主题，当前为${currentThemeLabel}`"
+              @click="handleCycleTheme"
+            >
+              <AppleIcon :name="currentThemeIcon" :size="16" />
+            </button>
+            <button
+              id="btn-refresh-history"
+              class="btn btn-icon btn-ghost"
+              type="button"
+              title="刷新历史记录"
+              aria-label="刷新历史记录"
+              @click="refreshHistory(true)"
+            >
+              <AppleIcon name="refresh" :size="16" />
+            </button>
+            <button
+              id="btn-open-settings"
+              class="btn btn-icon btn-ghost"
+              type="button"
+              title="偏好设置"
+              aria-label="偏好设置"
+              @click="settingsOpen = true"
+            >
+              <AppleIcon name="settings" :size="16" />
+            </button>
+            <button
+              id="btn-exit-app"
+              class="btn btn-icon btn-ghost"
+              type="button"
+              title="彻底退出 Sniplet"
+              aria-label="退出应用"
+              @click="handleExit"
+            >
+              <AppleIcon name="power" :size="15" />
+            </button>
           </div>
         </div>
 
-        <div class="action-bar no-drag">
-          <button id="btn-capture-region" class="btn btn-primary" type="button" @click="handleRegionCapture">
-            区域 / 窗口截图
+        <div class="window-controls no-drag" role="group" aria-label="窗口控制">
+          <button
+            id="btn-win-minimize"
+            class="win-ctrl-btn"
+            type="button"
+            title="最小化"
+            aria-label="最小化"
+            @click="handleMinimizeWindow"
+          >
+            <AppleIcon name="minimize" :size="13" />
           </button>
-          <button id="btn-capture-fullscreen" class="btn" type="button" @click="handleFullscreenCapture">
-            全屏截图
+          <button
+            id="btn-win-maximize"
+            class="win-ctrl-btn"
+            type="button"
+            :title="isWindowMaximized ? '还原窗口' : '最大化'"
+            :aria-label="isWindowMaximized ? '还原窗口' : '最大化'"
+            @click="handleToggleMaximize"
+          >
+            <AppleIcon :name="isWindowMaximized ? 'restore' : 'maximize'" :size="13" />
           </button>
-          <button id="btn-capture-scroll" class="btn" type="button" @click="handleScrollCapture">
-            滚动长截图
-          </button>
-          <button id="btn-refresh-history" class="btn" type="button" @click="refreshHistory(true)">
-            刷新
-          </button>
-          <button id="btn-open-settings" class="btn" type="button" @click="settingsOpen = true">
-            设置
-          </button>
-          <button id="btn-exit-app" class="btn btn-danger" type="button" @click="handleExit">
-            退出应用
+          <button
+            id="btn-win-hide"
+            class="win-ctrl-btn win-ctrl-close"
+            type="button"
+            title="隐藏到托盘（继续后台运行）"
+            aria-label="隐藏到托盘"
+            @click="handleHideToTray"
+          >
+            <AppleIcon name="close" :size="13" />
           </button>
         </div>
       </div>
 
-      <div class="window-controls no-drag" role="group" aria-label="窗口控制">
-        <button
-          id="btn-win-minimize"
-          class="win-ctrl-btn"
-          type="button"
-          title="最小化"
-          aria-label="最小化"
-          @click="handleMinimizeWindow"
-        >
-          <svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true">
-            <line x1="2" y1="6" x2="10" y2="6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
-          </svg>
-        </button>
-        <button
-          id="btn-win-maximize"
-          class="win-ctrl-btn"
-          type="button"
-          :title="isWindowMaximized ? '还原窗口' : '最大化'"
-          :aria-label="isWindowMaximized ? '还原窗口' : '最大化'"
-          @click="handleToggleMaximize"
-        >
-          <svg v-if="!isWindowMaximized" viewBox="0 0 12 12" width="11" height="11" aria-hidden="true">
-            <rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1" fill="none" stroke="currentColor" stroke-width="1.3" />
-          </svg>
-          <svg v-else viewBox="0 0 12 12" width="11" height="11" aria-hidden="true">
-            <rect x="2" y="3.8" width="6.2" height="6.2" rx="0.9" fill="none" stroke="currentColor" stroke-width="1.25" />
-            <path d="M4.2 3.8V2.6a.8.8 0 0 1 .8-.8h4.4a.8.8 0 0 1 .8.8V7a.8.8 0 0 1-.8.8H8.2" fill="none" stroke="currentColor" stroke-width="1.25" />
-          </svg>
-        </button>
-        <button
-          id="btn-win-hide"
-          class="win-ctrl-btn win-ctrl-close"
-          type="button"
-          title="隐藏到托盘（继续后台运行）"
-          aria-label="隐藏到托盘"
-          @click="handleHideToTray"
-        >
-          <svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true">
-            <path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
-          </svg>
-        </button>
-      </div>
-    </header>
-
-    <div class="subbar">
-      <div id="history-filters" class="filter-tabs" role="tablist" aria-label="截图来源筛选">
-        <button
-          v-for="tab in FILTER_TABS"
-          :key="tab.source"
-          class="filter-tab"
-          :class="{ active: activeSource === tab.source }"
-          :data-source="tab.source"
-          type="button"
-          @click="activeSource = tab.source"
-        >
-          {{ tab.label }}
-        </button>
-      </div>
-
-      <div class="subbar-right">
+      <div class="subbar no-drag">
         <label
           id="toggle-hide-main-label"
           class="quick-toggle-pill"
@@ -1001,16 +1112,25 @@ onBeforeUnmount(() => {
           <span class="quick-toggle-track" aria-hidden="true">
             <span class="quick-toggle-thumb" />
           </span>
+          <AppleIcon :name="hideMainOnCapture ? 'eye-off' : 'eye'" :size="13" />
           <span class="quick-toggle-text">截图时隐藏本窗口</span>
         </label>
 
-        <div class="status-pills">
-          <span id="history-count-pill" class="pill">{{ totalCount }} / {{ historyMaxItems }}</span>
-          <span id="tray-status-pill" :class="trayStatusClass">{{ trayStatusText }}</span>
-          <span id="hotkey-status-pill" :class="hotkeyStatusClass">{{ hotkeyStatusText }}</span>
+        <div class="subbar-right">
+          <div class="status-pills">
+            <span id="history-count-pill" class="pill">{{ totalCount }} / {{ historyMaxItems }}</span>
+            <span id="tray-status-pill" :class="trayStatusClass">
+              <span class="pill-dot" aria-hidden="true" />
+              {{ trayStatusText }}
+            </span>
+            <span id="hotkey-status-pill" :class="hotkeyStatusClass">
+              <span class="pill-dot" aria-hidden="true" />
+              {{ hotkeyStatusText }}
+            </span>
+          </div>
         </div>
       </div>
-    </div>
+    </header>
 
     <main class="history-grid-wrap">
       <div id="history-grid" class="history-grid">
@@ -1029,41 +1149,85 @@ onBeforeUnmount(() => {
             @keydown.enter="openPreview(entry.id)"
             @keydown.space.prevent="openPreview(entry.id)"
           >
-            <span class="history-source-badge">{{ formatSourceLabel(entry.source) }}</span>
+            <span class="history-source-badge liquid-glass">
+              {{ formatSourceLabel(entry.source) }}
+            </span>
             <img
               class="history-thumb"
               :src="thumbMap[entry.id] || ''"
               :alt="`截图 ${entry.width}x${entry.height}`"
             />
-            <span class="history-thumb-hover-tag" aria-hidden="true">预览大图</span>
+            <span class="history-thumb-hover-tag liquid-glass" aria-hidden="true">
+              <AppleIcon name="zoom-in" :size="12" />
+              预览大图
+            </span>
           </div>
           <div class="history-meta">
             <span>{{ entry.width }} × {{ entry.height }}</span>
             <span>{{ formatTimestamp(entry.created_at_ms) }}</span>
           </div>
           <div class="history-actions">
-            <button type="button" class="btn btn-sm btn-success" @click="handleCopyItem(entry.id)">
-              复制
-            </button>
-            <button type="button" class="btn btn-sm" @click="handleSaveItem(entry.id)">
-              保存
-            </button>
-            <button type="button" class="btn btn-sm" @click="openAnnotator(entry)">
-              标注
-            </button>
-            <button type="button" class="btn btn-sm" @click="handlePinItem(entry.id)">
-              贴图
-            </button>
-            <button type="button" class="btn btn-sm btn-danger" @click="handleDeleteItem(entry.id)">
-              删除
-            </button>
+            <div class="history-actions-primary">
+              <button
+                type="button"
+                class="card-action-btn primary"
+                title="复制到剪贴板"
+                @click="handleCopyItem(entry.id)"
+              >
+                <AppleIcon name="copy" :size="13" />
+                <span>复制</span>
+              </button>
+              <button
+                type="button"
+                class="card-action-btn"
+                title="在窗口内标注"
+                @click="openAnnotator(entry)"
+              >
+                <AppleIcon name="brush" :size="13" />
+                <span>标注</span>
+              </button>
+            </div>
+            <div class="history-actions-secondary">
+              <button
+                type="button"
+                class="card-action-btn icon-only"
+                title="保存到文件"
+                aria-label="保存"
+                @click="handleSaveItem(entry.id)"
+              >
+                <AppleIcon name="save" :size="14" />
+              </button>
+              <button
+                type="button"
+                class="card-action-btn icon-only"
+                title="置顶贴图"
+                aria-label="贴图"
+                @click="handlePinItem(entry.id)"
+              >
+                <AppleIcon name="pin" :size="14" />
+              </button>
+              <button
+                type="button"
+                class="card-action-btn icon-only danger"
+                title="删除记录"
+                aria-label="删除"
+                @click="handleDeleteItem(entry.id)"
+              >
+                <AppleIcon name="trash" :size="14" />
+              </button>
+            </div>
           </div>
         </article>
       </div>
 
       <div id="history-empty" class="empty-state" :class="{ hidden: filteredEntries.length > 0 }">
-        <div>暂无截图记录</div>
-        <div class="brand-sub">按 {{ shortcutDisplayText }} 或点击上方按钮开始截图，完成复制、保存或贴图后将自动保存至此。</div>
+        <div class="empty-state-icon" aria-hidden="true">
+          <AppleIcon name="crop" :size="24" />
+        </div>
+        <div class="empty-state-title">暂无截图记录</div>
+        <div class="brand-sub">
+          按 {{ shortcutDisplayText }} 或点击上方「区域截图」开始，完成复制、保存或贴图后将自动收录于此。
+        </div>
       </div>
     </main>
   </div>
@@ -1078,41 +1242,44 @@ onBeforeUnmount(() => {
     aria-label="原图预览"
   >
     <header class="lightbox-header">
-      <div class="lightbox-meta">
+      <div class="lightbox-meta-pill liquid-glass-elevated">
         <span class="pill">{{ formatSourceLabel(previewEntry.source) }}</span>
         <span class="lightbox-meta-item">{{ previewEntry.width }} × {{ previewEntry.height }}</span>
-        <span class="lightbox-meta-item">{{ formatTimestamp(previewEntry.created_at_ms) }}</span>
+        <span class="lightbox-meta-sep" aria-hidden="true">·</span>
+        <span>{{ formatTimestamp(previewEntry.created_at_ms) }}</span>
         <span v-if="previewIndex >= 0" class="lightbox-meta-counter">
           {{ previewIndex + 1 }} / {{ filteredEntries.length }}
         </span>
         <span v-if="previewLoading && !previewIsFullResLoaded" class="lightbox-loading-pill">
-          正在加载原图...
+          原图加载中...
         </span>
       </div>
 
-      <div class="lightbox-zoom-controls">
+      <div class="lightbox-zoom-controls liquid-glass-elevated">
         <button
           id="btn-lightbox-zoom-out"
-          class="btn btn-sm btn-icon"
+          class="btn btn-sm btn-icon btn-ghost"
           type="button"
           title="缩小 (-)"
+          aria-label="缩小"
           @click="zoomPreview('out')"
         >
-          −
+          <AppleIcon name="zoom-out" :size="15" />
         </button>
         <span id="lightbox-zoom-label" class="lightbox-zoom-readout">{{ previewZoomLabel }}</span>
         <button
           id="btn-lightbox-zoom-in"
-          class="btn btn-sm btn-icon"
+          class="btn btn-sm btn-icon btn-ghost"
           type="button"
           title="放大 (+)"
+          aria-label="放大"
           @click="zoomPreview('in')"
         >
-          +
+          <AppleIcon name="zoom-in" :size="15" />
         </button>
         <button
           id="btn-lightbox-zoom-actual"
-          class="btn btn-sm"
+          class="btn btn-sm btn-ghost"
           :class="{ active: previewZoomMode === 'custom' && previewZoom === 1 }"
           type="button"
           title="原始尺寸 (1)"
@@ -1122,23 +1289,25 @@ onBeforeUnmount(() => {
         </button>
         <button
           id="btn-lightbox-zoom-fit"
-          class="btn btn-sm"
+          class="btn btn-sm btn-ghost"
           :class="{ active: previewZoomMode === 'fit' }"
           type="button"
           title="适应窗口 (0)"
           @click="setPreviewFit"
         >
-          适应
+          <AppleIcon name="fit" :size="14" />
+          <span>适应</span>
         </button>
         <span class="toolbar-sep" />
         <button
           id="btn-lightbox-close"
-          class="btn btn-sm"
+          class="btn btn-sm btn-icon btn-ghost"
           type="button"
           title="关闭 (Esc)"
+          aria-label="关闭预览"
           @click="closePreview"
         >
-          关闭
+          <AppleIcon name="close" :size="15" />
         </button>
       </div>
     </header>
@@ -1152,13 +1321,13 @@ onBeforeUnmount(() => {
       <button
         v-if="hasPrevPreview"
         id="btn-lightbox-prev"
-        class="lightbox-nav-btn prev"
+        class="lightbox-nav-btn liquid-glass-elevated prev"
         type="button"
         title="上一张 (←)"
         aria-label="上一张"
         @click.stop="navigatePreview(-1)"
       >
-        ‹
+        <AppleIcon name="chevron-left" :size="20" />
       </button>
 
       <img
@@ -1181,57 +1350,63 @@ onBeforeUnmount(() => {
       <button
         v-if="hasNextPreview"
         id="btn-lightbox-next"
-        class="lightbox-nav-btn next"
+        class="lightbox-nav-btn liquid-glass-elevated next"
         type="button"
         title="下一张 (→)"
         aria-label="下一张"
         @click.stop="navigatePreview(1)"
       >
-        ›
+        <AppleIcon name="chevron-right" :size="20" />
       </button>
     </div>
 
     <footer class="lightbox-footer">
-      <div class="lightbox-actions">
+      <div class="lightbox-dock liquid-glass-elevated">
         <button
           id="btn-lightbox-copy"
           type="button"
-          class="btn btn-sm btn-success"
+          class="btn btn-sm btn-primary btn-pill"
           @click="handleCopyItem(previewEntry.id)"
         >
-          复制
+          <AppleIcon name="copy" :size="14" />
+          <span>复制</span>
         </button>
         <button
           id="btn-lightbox-save"
           type="button"
-          class="btn btn-sm"
+          class="btn btn-sm btn-ghost btn-pill"
           @click="handleSaveItem(previewEntry.id)"
         >
-          保存
+          <AppleIcon name="save" :size="14" />
+          <span>保存</span>
         </button>
         <button
           id="btn-lightbox-annotate"
           type="button"
-          class="btn btn-sm btn-primary"
+          class="btn btn-sm btn-ghost btn-pill"
           @click="openAnnotator(previewEntry)"
         >
-          标注
+          <AppleIcon name="brush" :size="14" />
+          <span>标注</span>
         </button>
         <button
           id="btn-lightbox-pin"
           type="button"
-          class="btn btn-sm"
+          class="btn btn-sm btn-ghost btn-pill"
           @click="handlePinItem(previewEntry.id)"
         >
-          贴图
+          <AppleIcon name="pin" :size="14" />
+          <span>贴图</span>
         </button>
+        <span class="toolbar-sep" />
         <button
           id="btn-lightbox-delete"
           type="button"
-          class="btn btn-sm btn-danger"
+          class="btn btn-sm btn-danger btn-pill"
           @click="handleDeleteItem(previewEntry.id)"
         >
-          删除
+          <AppleIcon name="trash" :size="14" />
+          <span>删除</span>
         </button>
       </div>
       <div class="lightbox-shortcut-hint">
@@ -1261,12 +1436,14 @@ onBeforeUnmount(() => {
         </div>
         <button
           id="btn-annotator-close"
-          class="btn btn-sm"
+          class="btn btn-sm btn-icon btn-ghost"
           type="button"
+          title="关闭标注 (Esc)"
+          aria-label="关闭标注"
           :disabled="annotatorBusy"
           @click="closeAnnotator()"
         >
-          关闭
+          <AppleIcon name="close" :size="15" />
         </button>
       </header>
 
@@ -1302,7 +1479,13 @@ onBeforeUnmount(() => {
     @saved="onSettingsSaved"
   />
 
-  <div id="toast" class="toast" :class="{ visible: toastVisible }" role="status" aria-live="polite">
+  <div
+    id="toast"
+    class="toast liquid-glass-elevated"
+    :class="{ visible: toastVisible }"
+    role="status"
+    aria-live="polite"
+  >
     {{ toastMessage }}
   </div>
 </template>

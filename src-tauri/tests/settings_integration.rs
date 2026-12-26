@@ -10,7 +10,7 @@ use sniplet_lib::settings::{
 };
 use sniplet_lib::types::{
     AppSettings, CaptureSourceKind, HotkeyAction, HotkeySpec, ImageFormat, RgbaImageData,
-    ShortcutsConfig,
+    ShortcutsConfig, ThemeMode,
 };
 use winreg::enums::HKEY_CURRENT_USER;
 use winreg::RegKey;
@@ -47,6 +47,7 @@ fn settings_defaults_store_roundtrip_clamp_and_validation() {
     assert_eq!(defaults.shortcuts.capture_fullscreen, "Ctrl+Alt+F");
     assert_eq!(defaults.shortcuts.capture_scroll, "Ctrl+Alt+S");
     assert_eq!(defaults.shortcuts.open_history, "F2");
+    assert_eq!(defaults.theme, ThemeMode::System);
 
     let spec_default = HotkeySpec::default();
     assert_eq!(spec_default.modifiers, 0x4000);
@@ -88,6 +89,7 @@ fn settings_defaults_store_roundtrip_clamp_and_validation() {
         pin_default_opacity: 75,
         scroll_frame_delay_ms: 450,
         scroll_max_frames: 60,
+        theme: ThemeMode::Dark,
     };
 
     let saved = ro_store.save(&custom).expect("save custom settings");
@@ -96,9 +98,26 @@ fn settings_defaults_store_roundtrip_clamp_and_validation() {
     assert_eq!(saved.shortcuts.capture_fullscreen, "Ctrl+Shift+F");
     assert_eq!(saved.shortcuts.capture_scroll, "Ctrl+Alt+S");
     assert_eq!(saved.shortcuts.open_history, "PrintScreen");
+    assert_eq!(saved.theme, ThemeMode::Dark);
 
     let reloaded = SettingsStore::new(nested_path.clone()).expect("reload settings");
     assert_eq!(reloaded.get(), saved);
+
+    // Switch to Light and back to System (reset) and verify persistence.
+    let mut light_cfg = saved.clone();
+    light_cfg.theme = ThemeMode::Light;
+    let saved_light = ro_store.save(&light_cfg).expect("save light theme");
+    assert_eq!(saved_light.theme, ThemeMode::Light);
+    assert_eq!(
+        SettingsStore::new(nested_path.clone()).expect("reload light").get().theme,
+        ThemeMode::Light
+    );
+    let reset_saved = ro_store.save(&AppSettings::default()).expect("save default reset");
+    assert_eq!(reset_saved.theme, ThemeMode::System);
+    assert_eq!(
+        SettingsStore::new(nested_path.clone()).expect("reload reset").get().theme,
+        ThemeMode::System
+    );
 
     // Corrupt JSON falls back cleanly to defaults.
     let corrupt_path = tmp.path().join("corrupt.json");
@@ -131,6 +150,7 @@ fn settings_defaults_store_roundtrip_clamp_and_validation() {
     assert_eq!(clamped.scroll_max_frames, 100);
     assert_eq!(clamped.default_save_dir, defaults.default_save_dir);
     assert_eq!(clamped.history_dir, defaults.history_dir);
+    assert_eq!(clamped.theme, ThemeMode::System);
 
     // validate_settings rejects out-of-range numeric values and empty dirs.
     assert!(validate_settings(&defaults).is_ok());

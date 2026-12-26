@@ -120,6 +120,9 @@ pub fn run() {
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
+            if let Some(main_win) = app_handle.get_webview_window("main") {
+                commands::apply_win11_rounded_corners(&main_win);
+            }
             let lc_hotkey = Arc::clone(&lifecycle_setup);
             let handle_for_hotkey = app_handle.clone();
 

@@ -162,6 +162,7 @@ pub fn create_pin_window_with_opacity(
     )))?;
 
     let hwnd_isize = window.hwnd().ok().map(|h| h.0 as isize);
+    crate::commands::apply_win11_rounded_corners(&window);
 
     let info = PinWindowInfo {
         pin_id: pin_id.clone(),
@@ -191,8 +192,10 @@ pub fn create_pin_window_with_opacity(
     window.show()?;
     if let Some(raw_hwnd) = hwnd_isize {
         let _ = strip_caption_and_set_topmost(raw_hwnd, Some(bounds), true);
+        crate::commands::apply_win11_rounded_corners_hwnd(raw_hwnd);
         let _ = app.run_on_main_thread(move || {
             let _ = strip_caption_and_set_topmost(raw_hwnd, Some(bounds), true);
+            crate::commands::apply_win11_rounded_corners_hwnd(raw_hwnd);
         });
     }
 
