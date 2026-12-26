@@ -33,6 +33,27 @@ export function getThemeModeIcon(mode: ThemeMode): IconName {
       return 'monitor';
   }
 }
+
+export function formatHotkeyStatusSummary(
+  regionShortcut: string,
+  historyShortcut: string,
+  registered: boolean,
+  hasFallbackError = false,
+): string {
+  const region = regionShortcut.trim();
+  const history = historyShortcut.trim();
+  if (!region && !history) {
+    return '快捷键未绑定';
+  }
+  const parts: string[] = [];
+  if (region) parts.push(`${region} 截图`);
+  if (history) parts.push(`${history} 历史`);
+  const combined = parts.join(' · ');
+  if (registered) {
+    return hasFallbackError ? `${combined} (备选)` : combined;
+  }
+  return `${combined} 未注册`;
+}
 </script>
 
 <script setup lang="ts">
@@ -85,6 +106,7 @@ const lifecycle = ref<LifecycleStatus | null>(null);
 const settingsOpen = ref(false);
 const currentSettings = ref<AppSettings | null>(null);
 const activeRegionShortcut = ref('F1');
+const activeHistoryShortcut = ref('F2');
 const historyMaxItems = ref(50);
 const hideMainOnCapture = ref(true);
 const updatingHideMain = ref(false);
@@ -127,19 +149,17 @@ const trayStatusClass = computed(() => {
 
 const hotkeyStatusText = computed(() => {
   if (!lifecycle.value) return '快捷键检测中';
-  const shortcut = activeRegionShortcut.value;
-  if (!shortcut) {
-    return '快捷键未绑定';
-  }
-  if (lifecycle.value.hotkey_registered) {
-    return lifecycle.value.hotkey_error ? '备选快捷键已注册' : `${shortcut} 已就绪`;
-  }
-  return `${shortcut} 未注册`;
+  return formatHotkeyStatusSummary(
+    activeRegionShortcut.value,
+    activeHistoryShortcut.value,
+    lifecycle.value.hotkey_registered,
+    Boolean(lifecycle.value.hotkey_error),
+  );
 });
 
 const hotkeyStatusClass = computed(() => {
   if (!lifecycle.value) return 'pill';
-  if (!activeRegionShortcut.value) return 'pill';
+  if (!activeRegionShortcut.value && !activeHistoryShortcut.value) return 'pill';
   return `pill ${lifecycle.value.hotkey_registered ? 'ok' : 'warn'}`;
 });
 
@@ -219,6 +239,7 @@ function cloneSettings(s: AppSettings): AppSettings {
 function applySettingsSnapshot(settings: AppSettings) {
   currentSettings.value = cloneSettings(settings);
   activeRegionShortcut.value = settings.shortcuts?.capture_region?.trim() || '';
+  activeHistoryShortcut.value = settings.shortcuts?.open_history?.trim() || '';
   hideMainOnCapture.value = Boolean(settings.hide_main_on_capture);
   applyThemeMode(normalizeThemeMode(settings.theme));
   if (typeof settings.history_max_items === 'number' && settings.history_max_items >= 10) {
@@ -510,12 +531,7 @@ onBeforeUnmount(() => {
         <div class="topbar-main" data-tauri-drag-region>
           <div class="brand" data-tauri-drag-region>
             <div class="brand-mark" data-tauri-drag-region>S</div>
-            <div class="brand-text" data-tauri-drag-region>
-              <div class="brand-title" data-tauri-drag-region>Sniplet</div>
-              <div class="brand-sub" data-tauri-drag-region>
-                {{ shortcutDisplayText }} · 历史图库
-              </div>
-            </div>
+            <div class="brand-title" data-tauri-drag-region>Sniplet</div>
           </div>
 
           <div

@@ -20,8 +20,8 @@ use tauri::{Manager, RunEvent, WindowEvent};
 
 use crate::commands::AppState;
 use crate::lifecycle::{
-    create_tray_icon_with_shortcuts, AppLifecycleState, HotkeyManager, SingleInstanceGuard,
-    DEFAULT_SINGLE_INSTANCE_MUTEX,
+    create_tray_icon_custom, AppLifecycleState, HotkeyManager, SingleInstanceGuard,
+    TrayIconClickAction, DEFAULT_SINGLE_INSTANCE_MUTEX,
 };
 use crate::settings::parse_shortcuts_bindings;
 use crate::types::{CaptureSourceKind, RectI32, RgbaImageData};
@@ -112,6 +112,8 @@ pub fn run() {
             commands::trigger_fullscreen_capture_cmd,
             commands::show_overlay_ready_cmd,
             commands::hide_overlay_cmd,
+            commands::hide_tray_menu_cmd,
+            commands::tray_menu_action_cmd,
             commands::close_scroll_hud_cmd,
             commands::get_lifecycle_state,
             commands::exit_app,
@@ -159,45 +161,28 @@ pub fn run() {
 
             lifecycle_setup.set_hotkey_manager(hotkey_mgr);
 
-            let lc_tray = Arc::clone(&lifecycle_setup);
-            let state_tray = state_setup.clone();
-            let tray_handles = create_tray_icon_with_shortcuts(
+            create_tray_icon_custom(
                 &app_handle,
                 &lifecycle_setup,
-                &initial_settings.shortcuts.capture_region,
-                &initial_settings.shortcuts.open_history,
                 move |handle, action| match action {
-                    "capture_region" => {
-                        let h = handle.clone();
-                        tauri::async_runtime::spawn_blocking(move || {
-                            let _ = commands::trigger_capture_and_open_overlay(
-                                &h,
-                                CaptureSourceKind::Region,
-                                None,
-                            );
-                        });
-                    }
-                    "open_history" => {
+                    TrayIconClickAction::OpenHistory => {
+                        let _ = commands::hide_tray_menu_if_open(handle);
                         if let Some(main_win) = handle.get_webview_window("main") {
                             commands::show_main_window_clean(&main_win);
                         }
                     }
-                    "exit_app" => {
+                    TrayIconClickAction::OpenContextMenu { x, y } => {
                         let h = handle.clone();
-                        let lc = Arc::clone(&lc_tray);
-                        let pins = Arc::clone(&state_tray.pins);
                         tauri::async_runtime::spawn_blocking(move || {
-                            let _ = pin::close_all_pins(&h, &pins);
-                            lc.cleanup(Some(&h));
-                            h.exit(0);
+                            let _ = commands::open_tray_menu_window(&h, x, y);
                         });
                     }
-                    _ => {}
                 },
             )?;
 
-            *state_setup.tray_capture_item.lock() = Some(tray_handles.capture_region_item);
-            *state_setup.tray_history_item.lock() = Some(tray_handles.open_history_item);
+            if !smoke_test_exit {
+                let _ = commands::ensure_tray_menu_window(&app_handle);
+            }
 
             if smoke_test_exit {
                 let status = lifecycle_setup.status_dto();
@@ -259,9 +244,17 @@ pub fn run() {
                             api.prevent_close();
                             state_win.scroll.stop_if_active();
                             let _ = window.hide();
+                        } else if label == "tray-menu" {
+                            api.prevent_close();
+                            let _ = window.hide();
                         } else if let Some(pin_id) = label.strip_prefix("pin-") {
                             state_win.pins.pins.lock().remove(pin_id);
                         }
+                    }
+                }
+                WindowEvent::Focused(false) => {
+                    if label == "tray-menu" {
+                        let _ = window.hide();
                     }
                 }
                 WindowEvent::Destroyed => {

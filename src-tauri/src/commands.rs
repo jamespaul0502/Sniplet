@@ -6,10 +6,9 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use parking_lot::Mutex;
-use tauri::menu::MenuItem;
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, State, WebviewUrl,
-    WebviewWindowBuilder, Wry,
+    WebviewWindowBuilder,
 };
 use tauri_plugin_dialog::DialogExt;
 use windows::Win32::Foundation::HWND;
@@ -26,9 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::annotate;
 use crate::capture;
 use crate::history::HistoryStore;
-use crate::lifecycle::{
-    format_tray_capture_label, format_tray_history_label, AppLifecycleState,
-};
+use crate::lifecycle::AppLifecycleState;
 use crate::pin::{self, PinManager};
 use crate::scroll::ScrollCaptureManager;
 use crate::settings::{
@@ -73,8 +70,6 @@ pub struct AppState {
     pub scroll: Arc<ScrollCaptureManager>,
     pub active_session: Arc<Mutex<Option<ActiveCaptureSession>>>,
     pub last_stitched: Arc<Mutex<Option<LastStitchedResult>>>,
-    pub tray_capture_item: Arc<Mutex<Option<MenuItem<Wry>>>>,
-    pub tray_history_item: Arc<Mutex<Option<MenuItem<Wry>>>>,
     pub capture_in_flight: Arc<Mutex<()>>,
     pub overlay_ready: Arc<AtomicBool>,
     pub overlay_bounds: Arc<Mutex<Option<RectI32>>>,
@@ -100,8 +95,6 @@ impl AppState {
             scroll,
             active_session: Arc::new(Mutex::new(None)),
             last_stitched: Arc::new(Mutex::new(None)),
-            tray_capture_item: Arc::new(Mutex::new(None)),
-            tray_history_item: Arc::new(Mutex::new(None)),
             capture_in_flight: Arc::new(Mutex::new(())),
             overlay_ready: Arc::new(AtomicBool::new(false)),
             overlay_bounds: Arc::new(Mutex::new(None)),
@@ -1045,13 +1038,137 @@ fn ensure_writable_dir(dir: &Path) -> Result<(), SnipletError> {
     Ok(())
 }
 
-fn update_tray_labels_for_settings(state: &AppState, settings: &AppSettings) {
-    if let Some(ref item) = *state.tray_capture_item.lock() {
-        let _ = item.set_text(format_tray_capture_label(&settings.shortcuts.capture_region));
+fn update_tray_labels_for_settings(app: &AppHandle, settings: &AppSettings) {
+    if app.get_webview_window("tray-menu").is_some() {
+        let _ = app.emit_to(
+            "tray-menu",
+            "sniplet://tray-menu-refresh",
+            serde_json::json!({
+                "capture_region": settings.shortcuts.capture_region,
+                "open_history": settings.shortcuts.open_history,
+            }),
+        );
     }
-    if let Some(ref item) = *state.tray_history_item.lock() {
-        let _ = item.set_text(format_tray_history_label(&settings.shortcuts.open_history));
+}
+
+fn compute_tray_menu_bounds_for_monitor(
+    click_x: i32,
+    click_y: i32,
+    mon: MonitorInfo,
+) -> RectI32 {
+    let scale = mon.scale_factor.clamp(0.75, 4.0);
+    let w = (216.0 * scale).round() as u32;
+    let h = (182.0 * scale).round() as u32;
+    let pad = (8.0 * scale).round().max(8.0) as i32;
+
+    let mon_left = mon.rect.x + pad;
+    let mon_right = mon.rect.x + mon.rect.width as i32 - pad;
+    let mon_top = mon.rect.y + pad;
+    let mon_bottom = mon.rect.y + mon.rect.height as i32 - pad;
+
+    let max_x = (mon_right - w as i32).max(mon_left);
+    let max_y = (mon_bottom - h as i32).max(mon_top);
+
+    let x = (click_x - (w as i32) / 2).clamp(mon_left, max_x);
+    let above_y = click_y - h as i32 - pad;
+    let y = if above_y >= mon_top {
+        above_y.clamp(mon_top, max_y)
+    } else {
+        (click_y + pad).clamp(mon_top, max_y)
+    };
+
+    RectI32 {
+        x,
+        y,
+        width: w.max(1),
+        height: h.max(1),
     }
+}
+
+pub fn ensure_tray_menu_window(app: &AppHandle) -> Result<tauri::WebviewWindow, SnipletError> {
+    if let Some(window) = app.get_webview_window("tray-menu") {
+        apply_win11_rounded_corners(&window);
+        return Ok(window);
+    }
+
+    let window =
+        WebviewWindowBuilder::new(app, "tray-menu", WebviewUrl::App("tray-menu.html".into()))
+            .title("Sniplet Menu")
+            .visible(false)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .inner_size(216.0, 182.0)
+            .build()?;
+
+    set_dwm_transitions_disabled(&window, true);
+    apply_win11_rounded_corners(&window);
+    Ok(window)
+}
+
+pub fn hide_tray_menu_if_open(app: &AppHandle) -> bool {
+    if let Some(window) = app.get_webview_window("tray-menu") {
+        let was_visible = window.is_visible().unwrap_or(false);
+        set_dwm_transitions_disabled(&window, true);
+        let _ = window.hide();
+        return was_visible;
+    }
+    false
+}
+
+pub fn open_tray_menu_window(
+    app: &AppHandle,
+    click_x: i32,
+    click_y: i32,
+) -> Result<(), SnipletError> {
+    capture::ensure_per_monitor_v2_dpi();
+    let (cx, cy) = if click_x == 0 && click_y == 0 {
+        capture::current_cursor_pos()
+            .map(|p| (p[0], p[1]))
+            .unwrap_or((click_x, click_y))
+    } else {
+        (click_x, click_y)
+    };
+
+    let monitors = capture::enumerate_monitors();
+    let mon = capture::monitor_index_for_point(&monitors, [cx, cy])
+        .and_then(|idx| monitors.get(idx).copied())
+        .or_else(|| monitors.iter().find(|m| m.is_primary).copied())
+        .or_else(|| monitors.first().copied())
+        .unwrap_or(MonitorInfo {
+            rect: RectI32 {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            work_area: RectI32 {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1040,
+            },
+            scale_factor: 1.0,
+            is_primary: true,
+        });
+
+    let bounds = compute_tray_menu_bounds_for_monitor(cx, cy, mon);
+    let window = ensure_tray_menu_window(app)?;
+
+    let cfg = app.state::<AppState>().settings.get();
+    let _ = app.emit_to(
+        "tray-menu",
+        "sniplet://tray-menu-refresh",
+        serde_json::json!({
+            "capture_region": cfg.shortcuts.capture_region,
+            "open_history": cfg.shortcuts.open_history,
+        }),
+    );
+
+    position_overlay_on_monitor(&window, bounds, true)?;
+    apply_win11_rounded_corners(&window);
+    Ok(())
 }
 
 fn apply_settings_change_blocking(
@@ -1079,7 +1196,7 @@ fn apply_settings_change_blocking(
     let bindings = parse_shortcuts_bindings(&saved_settings.shortcuts)?;
     let hotkey_statuses = state.lifecycle.update_hotkeys(bindings)?;
 
-    update_tray_labels_for_settings(state, &saved_settings);
+    update_tray_labels_for_settings(app, &saved_settings);
 
     let mut warnings = Vec::new();
     for st in &hotkey_statuses {
@@ -2266,6 +2383,59 @@ pub async fn show_overlay_ready_cmd(app: AppHandle) -> Result<(), SnipletError> 
 }
 
 #[tauri::command]
+pub async fn hide_tray_menu_cmd(app: AppHandle) -> Result<(), SnipletError> {
+    let _ = hide_tray_menu_if_open(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn tray_menu_action_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    action: String,
+) -> Result<(), SnipletError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), SnipletError> {
+        let was_visible = hide_tray_menu_if_open(&app);
+        match action.as_str() {
+            "capture_region" => {
+                if was_visible {
+                    unsafe {
+                        let _ = DwmFlush();
+                        let _ = DwmFlush();
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                trigger_capture_and_open_overlay(&app, CaptureSourceKind::Region, None)?;
+            }
+            "open_history" => {
+                if let Some(main_win) = app.get_webview_window("main") {
+                    show_main_window_clean(&main_win);
+                }
+            }
+            "open_settings" => {
+                if let Some(main_win) = app.get_webview_window("main") {
+                    show_main_window_clean(&main_win);
+                }
+                let _ = app.emit_to("main", "sniplet://open-settings", ());
+            }
+            "exit_app" => {
+                let _ = pin::close_all_pins(&app, &state.pins);
+                state.lifecycle.cleanup(Some(&app));
+                app.exit(0);
+            }
+            other => {
+                return Err(SnipletError::InvalidArgument(format!(
+                    "unsupported tray menu action '{other}'"
+                )));
+            }
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[tauri::command]
 pub async fn hide_overlay_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2553,5 +2723,38 @@ mod tests {
         assert_eq!(normalize_history_preview_mode(Some("preview")), "preview");
         assert_eq!(normalize_history_preview_mode(Some("other")), "preview");
         assert_eq!(normalize_history_preview_mode(None), "preview");
+    }
+
+    #[test]
+    fn tray_menu_bounds_clamps_above_taskbar_and_scales_on_high_dpi_secondary_monitor() {
+        let mon = MonitorInfo {
+            rect: RectI32 {
+                x: 2560,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            work_area: RectI32 {
+                x: 2560,
+                y: 0,
+                width: 1920,
+                height: 1040,
+            },
+            scale_factor: 1.5,
+            is_primary: false,
+        };
+        // Bottom-right taskbar tray click on secondary monitor
+        let bounds = compute_tray_menu_bounds_for_monitor(4450, 1060, mon);
+        assert_eq!(bounds.width, 324);
+        assert_eq!(bounds.height, 273);
+        assert!(bounds.x >= mon.rect.x + 12);
+        assert!(bounds.x + bounds.width as i32 <= mon.rect.x + mon.rect.width as i32 - 12);
+        assert!(bounds.y < 1060, "menu should open above bottom taskbar");
+        assert!(bounds.y >= mon.rect.y + 12);
+
+        // Top taskbar click -> opens below click
+        let top_bounds = compute_tray_menu_bounds_for_monitor(3000, 20, mon);
+        assert!(top_bounds.y > 20);
+        assert!(top_bounds.y + top_bounds.height as i32 <= mon.rect.y + mon.rect.height as i32 - 12);
     }
 }

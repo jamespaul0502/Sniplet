@@ -6,9 +6,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, Wry};
+use tauri::{AppHandle, Manager};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, LPARAM, WPARAM,
@@ -706,79 +705,55 @@ pub fn format_tray_history_label(shortcut: &str) -> String {
     }
 }
 
-pub struct TrayMenuHandles {
-    pub capture_region_item: MenuItem<Wry>,
-    pub open_history_item: MenuItem<Wry>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayIconClickAction {
+    OpenHistory,
+    OpenContextMenu { x: i32, y: i32 },
 }
 
-pub fn create_tray_icon_with_shortcuts<F>(
+pub fn create_tray_icon_custom<F>(
     app: &AppHandle,
     state: &AppLifecycleState,
-    capture_shortcut: &str,
-    history_shortcut: &str,
-    on_menu_action: F,
-) -> Result<TrayMenuHandles, SnipletError>
+    on_click: F,
+) -> Result<(), SnipletError>
 where
-    F: Fn(&AppHandle, &str) + Send + Sync + 'static,
+    F: Fn(&AppHandle, TrayIconClickAction) + Send + Sync + 'static,
 {
-    let item_region = MenuItem::with_id(
-        app,
-        "capture_region",
-        format_tray_capture_label(capture_shortcut),
-        true,
-        None::<&str>,
-    )?;
-    let item_history = MenuItem::with_id(
-        app,
-        "open_history",
-        format_tray_history_label(history_shortcut),
-        true,
-        None::<&str>,
-    )?;
-    let item_exit = MenuItem::with_id(app, "exit_app", "退出 Sniplet", true, None::<&str>)?;
-
-    let menu = Menu::with_items(app, &[&item_region, &item_history, &item_exit])?;
-
     let icon = load_embedded_tray_icon()?;
-    let action_cb = Arc::new(on_menu_action);
-    let click_cb = Arc::clone(&action_cb);
+    let click_cb = Arc::new(on_click);
 
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
         .tooltip("Sniplet 截图")
-        .menu(&menu)
         .show_menu_on_left_click(false)
-        .on_menu_event(move |app_handle, event| {
-            action_cb(app_handle, event.id().as_ref());
-        })
         .on_tray_icon_event(move |tray, event| {
             if let TrayIconEvent::Click {
-                button: MouseButton::Left,
+                button,
                 button_state: MouseButtonState::Up,
+                position,
                 ..
             } = event
             {
-                click_cb(tray.app_handle(), "open_history");
+                match button {
+                    MouseButton::Left => {
+                        click_cb(tray.app_handle(), TrayIconClickAction::OpenHistory);
+                    }
+                    MouseButton::Right => {
+                        click_cb(
+                            tray.app_handle(),
+                            TrayIconClickAction::OpenContextMenu {
+                                x: position.x.round() as i32,
+                                y: position.y.round() as i32,
+                            },
+                        );
+                    }
+                    _ => {}
+                }
             }
         })
         .build(app)?;
 
     state.set_tray_created(true);
-    Ok(TrayMenuHandles {
-        capture_region_item: item_region,
-        open_history_item: item_history,
-    })
-}
-
-pub fn create_tray_icon<F>(
-    app: &AppHandle,
-    state: &AppLifecycleState,
-    on_menu_action: F,
-) -> Result<(), SnipletError>
-where
-    F: Fn(&AppHandle, &str) + Send + Sync + 'static,
-{
-    let _ = create_tray_icon_with_shortcuts(app, state, "F1", "F2", on_menu_action)?;
     Ok(())
 }
 

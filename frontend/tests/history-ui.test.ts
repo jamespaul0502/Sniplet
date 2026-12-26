@@ -8,6 +8,7 @@ import {
   formatTimestamp,
 } from '../src/lib/history-model';
 import {
+  formatHotkeyStatusSummary,
   formatThemeModeLabel,
   getThemeModeIcon,
   isInteractiveTitlebarTarget,
@@ -177,6 +178,15 @@ describe('unified preview & annotate window, theme & titlebar helpers', () => {
     expect(getThemeModeIcon('system')).toBe('monitor');
     expect(getThemeModeIcon('light')).toBe('sun');
     expect(getThemeModeIcon('dark')).toBe('moon');
+  });
+
+  it('formatHotkeyStatusSummary clearly distinguishes capture and history shortcuts', () => {
+    expect(formatHotkeyStatusSummary('F1', 'F2', true, false)).toBe('F1 截图 · F2 历史');
+    expect(formatHotkeyStatusSummary('F1', '', true, false)).toBe('F1 截图');
+    expect(formatHotkeyStatusSummary('', 'F2', true, false)).toBe('F2 历史');
+    expect(formatHotkeyStatusSummary('', '', true, false)).toBe('快捷键未绑定');
+    expect(formatHotkeyStatusSummary('F1', 'F2', false, false)).toBe('F1 截图 · F2 历史 未注册');
+    expect(formatHotkeyStatusSummary('F1', 'F2', true, true)).toBe('F1 截图 · F2 历史 (备选)');
   });
 });
 

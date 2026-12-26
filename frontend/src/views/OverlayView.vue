@@ -63,8 +63,8 @@ const annotationState = new AnnotationState();
 const isHistoryAnnotate = ref(false);
 const isScrollMode = ref(false);
 const phase = ref<OverlayPhase>('select');
-const activeTool = ref<ToolKind | null>(null);
-const subbarOpen = ref(false);
+const activeTool = ref<ToolKind | null>('rect');
+const subbarOpen = ref(true);
 const subbarPlacement = ref<'below' | 'above'>('below');
 const toolSettings = ref<PerToolSettings>(loadToolSettings());
 const exportFormat = ref<ExportFormat>('png');
@@ -560,8 +560,8 @@ function releaseSessionMemory() {
   opTransformOriginal = null;
   opTransformPreview = null;
   selectedOpIndex.value = -1;
-  activeTool.value = null;
-  subbarOpen.value = false;
+  activeTool.value = 'rect';
+  subbarOpen.value = true;
   editingTextOpIndex = -1;
   selection = null;
   hoverWindowRect = null;
@@ -1209,9 +1209,10 @@ function onPointerUp(e: PointerEvent) {
 
     if (selection) {
       phase.value = isScrollMode.value ? 'scroll_ready' : 'annotate';
-      // Restrained default: start with single-row primary dock (no subbar open yet)
-      activeTool.value = null;
-      subbarOpen.value = false;
+      if (!isScrollMode.value) {
+        activeTool.value = 'rect';
+        subbarOpen.value = true;
+      }
     }
     renderScene();
     return;
@@ -1439,8 +1440,8 @@ async function initOverlay(modeOverride?: string | null) {
 
   annotationState.clear();
   syncUndoRedo();
-  activeTool.value = null;
-  subbarOpen.value = false;
+  activeTool.value = 'rect';
+  subbarOpen.value = true;
 
   if (baseImage) {
     baseImage.onload = null;

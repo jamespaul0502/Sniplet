@@ -58,15 +58,15 @@ const textInputRef = ref<HTMLInputElement | null>(null);
 
 const annotationState = new AnnotationState();
 
-// Restrained default: start with clean single-row primary dock (subbar closed until a tool is clicked)
-const activeTool = ref<ToolKind | null>(null);
-const subbarOpen = ref(false);
+// Default to Rectangle tool with contextual sub-bar open
+const activeTool = ref<ToolKind | null>('rect');
+const subbarOpen = ref(true);
 const toolSettings = ref<PerToolSettings>(loadToolSettings());
 const exportFormat = ref<ExportFormat>(props.defaultFormat);
 const canUndo = ref(false);
 const canRedo = ref(false);
 const selectedOpIndex = ref(-1);
-const canvasCursor = ref('default');
+const canvasCursor = ref('crosshair');
 
 const naturalWidth = ref(Math.max(1, props.imageWidth || 1));
 const naturalHeight = ref(Math.max(1, props.imageHeight || 1));
@@ -796,8 +796,9 @@ function loadImage(url: string) {
   textInputVisible.value = false;
   editingTextOpIndex = -1;
   selectedOpIndex.value = -1;
-  activeTool.value = null;
-  subbarOpen.value = false;
+  activeTool.value = 'rect';
+  subbarOpen.value = true;
+  canvasCursor.value = 'crosshair';
   toolSettings.value = loadToolSettings();
   annotationState.clear();
   syncUndoRedo();

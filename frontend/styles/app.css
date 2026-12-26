@@ -1247,11 +1247,11 @@ select {
 .toolbar-primary {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 5px 8px;
+  gap: 4px;
+  padding: 5px 7px;
   border-radius: 13px;
   box-shadow: var(--shadow-glass);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   max-width: 100%;
 }
 
@@ -1259,6 +1259,179 @@ select {
   display: inline-flex;
   align-items: center;
   gap: 3px;
+}
+
+.toolbar-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-ink-primary);
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--ease-apple),
+    color 140ms var(--ease-apple),
+    transform var(--duration-press) var(--ease-apple);
+}
+
+.toolbar-icon-btn:hover:not(:disabled):not(.active) {
+  background: var(--color-surface-hover);
+}
+
+.toolbar-icon-btn:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.toolbar-icon-btn:focus-visible {
+  outline: 2px solid var(--color-apple-blue);
+  outline-offset: 1px;
+}
+
+.toolbar-icon-btn:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+}
+
+.toolbar-icon-btn.active {
+  background: var(--color-apple-blue-soft);
+  color: var(--color-apple-blue);
+}
+
+.toolbar-icon-btn.is-danger,
+.toolbar-icon-btn.btn-danger {
+  background: transparent;
+  border-color: transparent;
+  color: var(--color-danger);
+}
+
+.toolbar-icon-btn.is-danger:hover:not(:disabled),
+.toolbar-icon-btn.btn-danger:hover:not(:disabled) {
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+
+.toolbar-format-select {
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: var(--color-surface-subtle);
+  color: var(--color-ink-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  outline: none;
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--ease-apple),
+    color 140ms var(--ease-apple),
+    border-color 140ms var(--ease-apple);
+}
+
+.toolbar-format-select:hover:not(:disabled) {
+  background: var(--color-surface-hover);
+  color: var(--color-ink-primary);
+}
+
+.toolbar-format-select:focus {
+  border-color: var(--color-apple-blue);
+  color: var(--color-ink-primary);
+}
+
+.toolbar-format-select:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.btn-copy-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: var(--color-apple-blue);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--ease-apple),
+    transform var(--duration-press) var(--ease-apple);
+}
+
+.btn-copy-cta:hover:not(:disabled) {
+  background: var(--color-apple-blue-hover);
+}
+
+.btn-copy-cta:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.btn-copy-cta:focus-visible {
+  outline: 2px solid var(--color-apple-blue);
+  outline-offset: 2px;
+}
+
+.btn-copy-cta:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.toolbar-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--ease-apple),
+    color 140ms var(--ease-apple),
+    transform var(--duration-press) var(--ease-apple);
+}
+
+.toolbar-close-btn.toolbar-close-pill {
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-subtle);
+}
+
+.toolbar-close-btn:hover:not(:disabled) {
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+
+.toolbar-close-btn:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.toolbar-close-btn:focus-visible {
+  outline: 2px solid var(--color-apple-blue);
+  outline-offset: 1px;
+}
+
+.toolbar-close-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
 }
 
 .toolbar-primary .tool-btn {
@@ -1274,7 +1447,7 @@ select {
 
 .toolbar-primary .tool-btn.active {
   background: var(--color-apple-blue-soft);
-  border-color: var(--color-apple-blue);
+  border-color: transparent;
   color: var(--color-apple-blue);
 }
 
@@ -2131,6 +2304,107 @@ select {
   align-items: center;
   gap: 5px;
   flex-wrap: wrap;
+}
+
+/* ---------- Custom Apple Liquid Glass Tray Context Menu ---------- */
+.tray-menu-body {
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: var(--color-surface);
+}
+
+.tray-menu-panel {
+  box-sizing: border-box;
+  width: 100vw;
+  height: 100vh;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  background: var(--glass-bg-elevated);
+  border: 1px solid var(--glass-border);
+  border-top: 1px solid var(--glass-specular-top);
+}
+
+.tray-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-ink-primary);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-apple),
+    color 120ms var(--ease-apple),
+    transform var(--duration-press) var(--ease-apple);
+}
+
+.tray-menu-item-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.tray-menu-item:hover:not(:disabled) {
+  background: var(--color-apple-blue);
+  color: #ffffff;
+}
+
+.tray-menu-item:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.tray-menu-item:focus-visible {
+  outline: 2px solid var(--color-apple-blue);
+  outline-offset: -2px;
+}
+
+.tray-menu-item:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+.tray-menu-kbd {
+  font-family: var(--font-text);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--color-ink-secondary);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.tray-menu-item:hover:not(:disabled) .tray-menu-kbd {
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.tray-menu-sep {
+  height: 1px;
+  margin: 4px 8px;
+  background: var(--color-border);
+  flex-shrink: 0;
+}
+
+.tray-menu-item.danger {
+  color: var(--color-danger);
+}
+
+.tray-menu-item.danger:hover:not(:disabled) {
+  background: var(--color-danger);
+  color: #ffffff;
 }
 
 .hidden {

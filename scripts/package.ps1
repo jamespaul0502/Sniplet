@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Sniplet Windows NSIS installer packaging script (Vue 3 + TypeScript + Tauri v2 + Rust).
 
@@ -39,7 +39,7 @@ if (-not (Test-Path $tauriConfPath)) {
 
 $tauriConf = Get-Content -Path $tauriConfPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $productName = if ($tauriConf.productName) { [string]$tauriConf.productName } else { 'Sniplet' }
-$version = if ($tauriConf.version) { [string]$tauriConf.version } else { '1.0.0' }
+$version = if ($tauriConf.version) { [string]$tauriConf.version } else { '1.2.0' }
 
 if (-not $OutDir) {
     $OutDir = Join-Path $repoRoot 'release'
@@ -120,6 +120,58 @@ try {
 }
 finally {
     Pop-Location
+}
+
+# 4b. Apply custom NSIS reinstall.nsh ("Do not uninstall" first & default on upgrade) and recompile NSIS installer
+$customReinstallNsh = Join-Path $srcTauriDir 'nsis\reinstall.nsh'
+$nsisWorkDir = Join-Path $srcTauriDir 'target\release\nsis\x64'
+$nsisScript = Join-Path $nsisWorkDir 'installer.nsi'
+if ((Test-Path $customReinstallNsh) -and (Test-Path $nsisScript)) {
+    $tauriCacheDir = Join-Path $env:LOCALAPPDATA 'tauri'
+    $makensisExe = Join-Path $tauriCacheDir 'NSIS\makensis.exe'
+    if (-not (Test-Path $makensisExe) -and (Test-Path $tauriCacheDir)) {
+        $foundMakensis = Get-ChildItem -Path $tauriCacheDir -Directory -Filter 'NSIS*' -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName 'makensis.exe' } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+        if ($foundMakensis) {
+            $makensisExe = $foundMakensis
+        }
+    }
+    if (-not (Test-Path $makensisExe)) {
+        $makensisCmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
+        if ($makensisCmd) {
+            $makensisExe = $makensisCmd.Source
+        }
+    }
+    if (-not (Test-Path $makensisExe)) {
+        throw "makensis.exe not found under $tauriCacheDir; cannot compile custom reinstall.nsh"
+    }
+
+    Write-Step "Applying custom NSIS reinstall.nsh (default: Do not uninstall) and recompiling installer"
+    $targetReinstallNsh = Join-Path $nsisWorkDir 'pages\reinstall.nsh'
+    Copy-Item -LiteralPath $customReinstallNsh -Destination $targetReinstallNsh -Force
+
+    Push-Location $nsisWorkDir
+    try {
+        $pluginsRoot = Join-Path $tauriCacheDir 'NSIS-plugins'
+        & $makensisExe /V2 "/DADDITIONALPLUGINSPATH=$pluginsRoot" 'installer.nsi'
+        if ($LASTEXITCODE -ne 0) {
+            throw "makensis.exe failed compiling custom reinstall.nsh (exit code $LASTEXITCODE)"
+        }
+    }
+    finally {
+        Pop-Location
+    }
+
+    $recompiledOutput = Join-Path $nsisWorkDir 'nsis-output.exe'
+    if (-not (Test-Path $recompiledOutput)) {
+        throw "Recompiled NSIS output not found: $recompiledOutput"
+    }
+    $bundleInstallerPath = Join-Path $srcTauriDir ("target\release\bundle\nsis\{0}_{1}_x64-setup.exe" -f $productName, $version)
+    Copy-Item -LiteralPath $recompiledOutput -Destination $bundleInstallerPath -Force
+    Write-Host "  Custom reinstall.nsh compiled into $bundleInstallerPath" -ForegroundColor Green
 }
 
 $builtExe = Join-Path $srcTauriDir 'target\release\sniplet.exe'

@@ -249,9 +249,17 @@ export const exportHistoryAnnotated = (
 export const deleteHistoryItem = (id: string) =>
   invokeCommand<void>('delete_history_item', { id });
 
-// Lifecycle
+// Lifecycle & Tray Menu
+export type TrayMenuAction = 'capture_region' | 'open_history' | 'open_settings' | 'exit_app';
+
 export const getLifecycleState = () =>
   invokeCommand<LifecycleStatus>('get_lifecycle_state');
+
+export const trayMenuAction = (action: TrayMenuAction) =>
+  invokeCommand<void>('tray_menu_action_cmd', { action });
+
+export const hideTrayMenu = () =>
+  invokeCommand<void>('hide_tray_menu_cmd');
 
 export const exitApp = () =>
   invokeCommand<void>('exit_app');

@@ -183,17 +183,18 @@ function isLightColor(hex: string): boolean {
     class="toolbar-stack"
     :class="{ 'subbar-above': subbarPlacement === 'above' }"
   >
-    <!-- Row 1: Ultra-clean single-row Primary Dock -->
+    <!-- Row 1: Sleek icon-first Apple Liquid Glass Primary Dock -->
     <div
       class="toolbar-primary liquid-glass"
       role="toolbar"
       aria-label="标注与导出工具栏"
     >
+      <!-- Group 1: 6 drawing tools -->
       <div class="toolbar-group">
         <button
           v-for="tool in TOOLS"
           :key="tool.kind"
-          class="btn btn-sm btn-icon tool-btn"
+          class="toolbar-icon-btn tool-btn"
           :class="{ active: activeTool === tool.kind }"
           :data-tool="tool.kind"
           type="button"
@@ -209,10 +210,11 @@ function isLightColor(hex: string): boolean {
 
       <span class="toolbar-sep" />
 
+      <!-- Group 2: Undo / Redo / Delete -->
       <div class="toolbar-group">
         <button
           :id="withOverlayIds ? 'btn-undo' : undefined"
-          class="btn btn-sm btn-icon"
+          class="toolbar-icon-btn"
           type="button"
           title="撤销 (Ctrl+Z)"
           aria-label="撤销"
@@ -223,7 +225,7 @@ function isLightColor(hex: string): boolean {
         </button>
         <button
           :id="withOverlayIds ? 'btn-redo' : undefined"
-          class="btn btn-sm btn-icon"
+          class="toolbar-icon-btn"
           type="button"
           title="重做 (Ctrl+Y)"
           aria-label="重做"
@@ -235,7 +237,7 @@ function isLightColor(hex: string): boolean {
         <button
           v-if="hasSelection"
           :id="withOverlayIds ? 'btn-delete-op' : undefined"
-          class="btn btn-sm btn-icon btn-danger"
+          class="toolbar-icon-btn toolbar-close-btn"
           type="button"
           title="删除选中标注 (Delete)"
           aria-label="删除选中标注"
@@ -248,71 +250,75 @@ function isLightColor(hex: string): boolean {
 
       <span class="toolbar-sep" />
 
-      <select
-        :id="withOverlayIds ? 'export-format-select' : undefined"
-        class="toolbar-select"
-        :value="exportFormat"
-        aria-label="保存格式"
-        title="保存格式"
-        :disabled="busy"
-        @change="onExportFormatInput"
-      >
-        <option value="png">PNG</option>
-        <option value="jpeg">JPEG</option>
-        <option value="bmp">BMP</option>
-      </select>
-
+      <!-- Group 3: Icon-first utility & export actions -->
       <div class="toolbar-group">
         <button
           v-if="showScrollAction"
           id="btn-toolbar-scroll"
-          class="btn btn-sm"
+          class="toolbar-icon-btn"
           type="button"
           title="滚动长截图"
           aria-label="滚动长截图"
           :disabled="busy || exportDisabled"
           @click="emit('scroll-capture')"
         >
-          <AppleIcon name="scroll" :size="14" />
-          <span>长截图</span>
+          <AppleIcon name="scroll" :size="15" />
         </button>
         <button
           :id="withOverlayIds ? 'btn-pin' : undefined"
-          class="btn btn-sm"
+          class="toolbar-icon-btn"
           type="button"
           title="置顶贴图"
+          aria-label="置顶贴图"
           :disabled="busy || exportDisabled"
           @click="emit('pin')"
         >
-          <AppleIcon name="pin" :size="14" />
-          <span>贴图</span>
+          <AppleIcon name="pin" :size="15" />
         </button>
         <button
           :id="withOverlayIds ? 'btn-save' : undefined"
-          class="btn btn-sm"
+          class="toolbar-icon-btn"
           type="button"
           title="保存图片"
+          aria-label="保存图片"
           :disabled="busy || exportDisabled"
           @click="emit('save')"
         >
-          <AppleIcon name="save" :size="14" />
-          <span>保存</span>
+          <AppleIcon name="save" :size="15" />
         </button>
+        <select
+          :id="withOverlayIds ? 'export-format-select' : undefined"
+          class="toolbar-format-select"
+          :value="exportFormat"
+          aria-label="保存格式"
+          title="保存格式"
+          :disabled="busy"
+          @change="onExportFormatInput"
+        >
+          <option value="png">PNG</option>
+          <option value="jpeg">JPG</option>
+          <option value="bmp">BMP</option>
+        </select>
+      </div>
+
+      <span class="toolbar-sep" />
+
+      <div class="toolbar-group">
         <button
           :id="withOverlayIds ? 'btn-copy' : undefined"
-          class="btn btn-sm btn-primary"
+          class="btn-copy-cta"
           type="button"
           title="复制到剪贴板 (Enter)"
           :disabled="busy || exportDisabled"
           @click="emit('copy')"
         >
-          <AppleIcon name="copy" :size="14" />
+          <AppleIcon name="check" :size="14" :stroke-width="2" />
           <span>复制</span>
         </button>
         <button
           :id="withOverlayIds ? 'btn-cancel' : undefined"
-          class="btn btn-sm btn-danger"
-          :class="{ 'btn-icon': !showCloseText }"
+          class="toolbar-icon-btn toolbar-close-btn"
+          :class="{ 'toolbar-close-pill': showCloseText }"
           type="button"
           :title="`${closeLabel} (Esc)`"
           :aria-label="closeLabel"
@@ -325,7 +331,7 @@ function isLightColor(hex: string): boolean {
       </div>
     </div>
 
-    <!-- Row 2: Contextual Sub-Bar (shown only when a tool is expanded) -->
+    <!-- Row 2: Contextual Sub-Bar (shown when a tool is expanded) -->
     <div
       v-if="showSubbar"
       class="toolbar-subbar liquid-glass"
@@ -354,7 +360,7 @@ function isLightColor(hex: string): boolean {
         <template v-if="activeTool === 'rect'">
           <span class="toolbar-sep" />
           <button
-            class="btn btn-sm btn-icon fill-toggle-btn"
+            class="toolbar-icon-btn fill-toggle-btn"
             :class="{ active: toolSettings.rect.filled }"
             data-rect-fill-toggle
             type="button"
@@ -394,7 +400,7 @@ function isLightColor(hex: string): boolean {
       <template v-else-if="activeTool === 'text'">
         <select
           :id="withOverlayIds ? 'font-size-select' : undefined"
-          class="toolbar-select"
+          class="toolbar-format-select"
           :value="toolSettings.text.fontSize"
           aria-label="字号"
           title="文字字号"
