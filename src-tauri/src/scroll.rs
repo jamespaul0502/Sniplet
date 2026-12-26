@@ -15,6 +15,8 @@ use crate::types::{
 };
 
 const STATIC_ROW_MAX_MAD: f64 = 1.5;
+const STATIC_COL_MAX_MAD: f64 = 1.5;
+const ACTIVE_PAIR_MIN_MAD: f64 = 0.25;
 const MIN_VARIANCE: f64 = 0.5;
 const COARSE_THRESHOLD_PIXELS: usize = 300_000;
 const COARSE_STRIDE_X: usize = 4;
@@ -58,15 +60,164 @@ fn to_luma_cropped(frame: &RgbaImageData, cmp_width: usize) -> Vec<f32> {
     luma
 }
 
-fn row_mad(a: &[f32], b: &[f32], cmp_w: usize, y: usize) -> f64 {
-    let start = y * cmp_w;
-    let ra = &a[start..start + cmp_w];
-    let rb = &b[start..start + cmp_w];
+fn row_mad_range(a: &[f32], b: &[f32], stride: usize, x0: usize, x1: usize, y: usize) -> f64 {
+    let width = x1.saturating_sub(x0);
+    if width == 0 {
+        return 0.0;
+    }
+    let start = y * stride + x0;
+    let ra = &a[start..start + width];
+    let rb = &b[start..start + width];
     let mut sum = 0.0f64;
-    for i in 0..cmp_w {
+    for i in 0..width {
         sum += (ra[i] - rb[i]).abs() as f64;
     }
-    sum / (cmp_w as f64)
+    sum / (width as f64)
+}
+
+fn col_mad_range(a: &[f32], b: &[f32], stride: usize, y0: usize, y1: usize, x: usize) -> f64 {
+    let rows = y1.saturating_sub(y0);
+    if rows == 0 {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    for y in y0..y1 {
+        let idx = y * stride + x;
+        sum += (a[idx] - b[idx]).abs() as f64;
+    }
+    sum / (rows as f64)
+}
+
+fn extract_luma_roi(luma: &[f32], stride: usize, h: usize, x0: usize, x1: usize) -> Vec<f32> {
+    let roi_w = x1 - x0;
+    let mut out = Vec::with_capacity(h * roi_w);
+    for y in 0..h {
+        let row_start = y * stride + x0;
+        out.extend_from_slice(&luma[row_start..row_start + roi_w]);
+    }
+    out
+}
+
+fn find_widest_dynamic_span(dynamic_cols: &[bool], max_gap: usize, min_width: usize) -> Option<(usize, usize)> {
+    let n = dynamic_cols.len();
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new(); // (start, end_excl, active_count)
+    let mut i = 0usize;
+    while i < n {
+        if !dynamic_cols[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = i + 1;
+        let mut active = 1usize;
+        let mut j = i + 1;
+        while j < n {
+            if dynamic_cols[j] {
+                active += 1;
+                end = j + 1;
+                j += 1;
+            } else {
+                let gap_start = j;
+                while j < n && !dynamic_cols[j] {
+                    j += 1;
+                }
+                if j < n && (j - gap_start) <= max_gap {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+        }
+        runs.push((start, end, active));
+        i = j;
+    }
+
+    runs.into_iter()
+        .filter(|&(s, e, _)| (e - s) >= min_width)
+        .max_by_key(|&(s, e, active)| (active, e - s))
+        .map(|(s, e, _)| (s, e))
+}
+
+fn detect_horizontal_roi(
+    lumas: &[Vec<f32>],
+    active_pairs: &[(usize, usize)],
+    cmp_w: usize,
+    y0: usize,
+    y1: usize,
+) -> (usize, usize) {
+    let min_roi_w = 32usize.min(cmp_w);
+    if active_pairs.is_empty() || cmp_w <= min_roi_w || y1 <= y0 {
+        return (0, cmp_w);
+    }
+
+    let required_hits = if active_pairs.len() >= 3 {
+        (active_pairs.len() + 1) / 2
+    } else {
+        1
+    };
+
+    let mut dynamic_cols = vec![false; cmp_w];
+    for x in 0..cmp_w {
+        let mut hits = 0usize;
+        for &(a, b) in active_pairs {
+            if col_mad_range(&lumas[a], &lumas[b], cmp_w, y0, y1, x) > STATIC_COL_MAX_MAD {
+                hits += 1;
+                if hits >= required_hits {
+                    dynamic_cols[x] = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let max_gap = (cmp_w / 10).clamp(16, 64);
+    find_widest_dynamic_span(&dynamic_cols, max_gap, min_roi_w).unwrap_or((0, cmp_w))
+}
+
+fn detect_pair_horizontal_roi(
+    prev: &[f32],
+    next: &[f32],
+    cmp_w: usize,
+    y0: usize,
+    y1: usize,
+) -> Option<(usize, usize)> {
+    let min_roi_w = 32usize.min(cmp_w);
+    if cmp_w <= min_roi_w || y1 <= y0 {
+        return None;
+    }
+    let mut dynamic_cols = vec![false; cmp_w];
+    for x in 0..cmp_w {
+        if col_mad_range(prev, next, cmp_w, y0, y1, x) > STATIC_COL_MAX_MAD {
+            dynamic_cols[x] = true;
+        }
+    }
+    let max_gap = (cmp_w / 10).clamp(16, 64);
+    find_widest_dynamic_span(&dynamic_cols, max_gap, min_roi_w)
+}
+
+fn compute_unchanged_ratio(
+    prev: &[f32],
+    next: &[f32],
+    stride: usize,
+    y0: usize,
+    y1: usize,
+    tol: f32,
+) -> f64 {
+    let rows = y1.saturating_sub(y0);
+    let total = rows * stride;
+    if total == 0 {
+        return 1.0;
+    }
+    let start = y0 * stride;
+    let ps = &prev[start..start + total];
+    let ns = &next[start..start + total];
+    let mut unchanged = 0usize;
+    for i in 0..total {
+        if (ps[i] - ns[i]).abs() <= tol {
+            unchanged += 1;
+        }
+    }
+    (unchanged as f64) / (total as f64)
 }
 
 fn overall_mad(a: &[f32], b: &[f32]) -> f64 {
@@ -180,14 +331,13 @@ fn search_shift_range(
     bot_s: usize,
     start_shift: usize,
     end_shift: usize,
-    config: &StitchConfig,
+    max_mad: f64,
+    min_ncc: f64,
 ) -> Option<(usize, OverlapMetrics)> {
     if start_shift > end_shift {
         return None;
     }
     let dyn_h = h - top_s - bot_s;
-    let max_mad = config.max_mad as f64;
-    let min_ncc = config.min_ncc as f64;
 
     if let (Some(pc), Some(nc)) = (prev_coarse, next_coarse) {
         let mut coarse_scores: Vec<(usize, OverlapMetrics)> =
@@ -258,6 +408,81 @@ fn search_shift_range(
     best
 }
 
+fn search_shift_two_stage(
+    prev: &[f32],
+    next: &[f32],
+    prev_coarse: Option<&[f32]>,
+    next_coarse: Option<&[f32]>,
+    coarse_w: usize,
+    cmp_w: usize,
+    h: usize,
+    top_s: usize,
+    bot_s: usize,
+    min_shift: usize,
+    max_shift: usize,
+    max_mad: f64,
+    min_ncc: f64,
+) -> Option<(usize, OverlapMetrics)> {
+    let primary = search_shift_range(
+        prev,
+        next,
+        prev_coarse,
+        next_coarse,
+        coarse_w,
+        cmp_w,
+        h,
+        top_s,
+        bot_s,
+        min_shift,
+        max_shift,
+        max_mad,
+        min_ncc,
+    );
+    if primary.is_some() {
+        return primary;
+    }
+    let fallback_end = min_shift.saturating_sub(1).min(max_shift);
+    search_shift_range(
+        prev,
+        next,
+        prev_coarse,
+        next_coarse,
+        coarse_w,
+        cmp_w,
+        h,
+        top_s,
+        bot_s,
+        1,
+        fallback_end,
+        max_mad,
+        min_ncc,
+    )
+}
+
+fn is_static_or_noisy_dup(
+    m0_full: OverlapMetrics,
+    m0_roi: OverlapMetrics,
+    full_unchanged: f64,
+) -> bool {
+    if m0_full.var_p <= MIN_VARIANCE || m0_full.var_n <= MIN_VARIANCE {
+        return false;
+    }
+    if m0_full.mad <= 6.0 && m0_full.ncc >= 0.80 {
+        return true;
+    }
+    if full_unchanged >= 0.88 && m0_full.ncc >= 0.70 && m0_full.mad <= 12.0 {
+        return true;
+    }
+    if m0_roi.var_p > MIN_VARIANCE
+        && m0_roi.var_n > MIN_VARIANCE
+        && m0_roi.mad <= 6.0
+        && m0_roi.ncc >= 0.80
+    {
+        return true;
+    }
+    false
+}
+
 pub fn stitch_frames(
     frames: &[RgbaImageData],
     config: &StitchConfig,
@@ -303,22 +528,29 @@ pub fn stitch_frames(
         ));
     }
 
-    let cmp_w = if width > (config.scrollbar_margin as usize) + 16 {
+    let base_cmp_w = if width > (config.scrollbar_margin as usize) + 16 {
         width - (config.scrollbar_margin as usize)
     } else {
         width
     };
 
-    let lumas: Vec<Vec<f32>> = frames.iter().map(|f| to_luma_cropped(f, cmp_w)).collect();
+    let full_lumas: Vec<Vec<f32>> = frames.iter().map(|f| to_luma_cropped(f, base_cmp_w)).collect();
 
     // Identify non-identical consecutive frame pairs so duplicate frames don't inflate static detection.
+    // Use a low threshold so narrow inner-pane scrolling (with wide static sidebars) still registers.
     let mut active_pairs: Vec<(usize, usize)> = Vec::new();
-    for i in 0..(lumas.len() - 1) {
-        if overall_mad(&lumas[i], &lumas[i + 1]) > STATIC_ROW_MAX_MAD {
+    for i in 0..(full_lumas.len() - 1) {
+        if overall_mad(&full_lumas[i], &full_lumas[i + 1]) > ACTIVE_PAIR_MIN_MAD {
             active_pairs.push((i, i + 1));
         }
     }
 
+    // 1. Detect horizontal static chrome (left/right sidebars, borders, panels) to isolate the
+    //    inner scrolling column band [roi_x0, roi_x1).
+    let (roi_x0, roi_x1) = detect_horizontal_roi(&full_lumas, &active_pairs, base_cmp_w, 0, height);
+    let roi_w = roi_x1 - roi_x0;
+
+    // 2. Detect static top/bottom rows strictly across the active horizontal ROI [roi_x0, roi_x1).
     let min_dyn_h = (config.min_overlap as usize).max(16).min(height);
     let mut top_s = 0usize;
     let mut bot_s = 0usize;
@@ -327,9 +559,10 @@ pub fn stitch_frames(
         let max_top = (config.top_static_max as usize).min(height.saturating_sub(min_dyn_h));
         while top_s < max_top {
             let y = top_s;
-            let all_static = active_pairs
-                .iter()
-                .all(|&(a, b)| row_mad(&lumas[a], &lumas[b], cmp_w, y) <= STATIC_ROW_MAX_MAD);
+            let all_static = active_pairs.iter().all(|&(a, b)| {
+                row_mad_range(&full_lumas[a], &full_lumas[b], base_cmp_w, roi_x0, roi_x1, y)
+                    <= STATIC_ROW_MAX_MAD
+            });
             if all_static && (height - (top_s + 1)) >= min_dyn_h {
                 top_s += 1;
             } else {
@@ -341,9 +574,10 @@ pub fn stitch_frames(
             (config.bottom_static_max as usize).min(height.saturating_sub(top_s + min_dyn_h));
         while bot_s < max_bot {
             let y = height - 1 - bot_s;
-            let all_static = active_pairs
-                .iter()
-                .all(|&(a, b)| row_mad(&lumas[a], &lumas[b], cmp_w, y) <= STATIC_ROW_MAX_MAD);
+            let all_static = active_pairs.iter().all(|&(a, b)| {
+                row_mad_range(&full_lumas[a], &full_lumas[b], base_cmp_w, roi_x0, roi_x1, y)
+                    <= STATIC_ROW_MAX_MAD
+            });
             if all_static && (height - top_s - (bot_s + 1)) >= min_dyn_h {
                 bot_s += 1;
             } else {
@@ -353,13 +587,27 @@ pub fn stitch_frames(
     }
 
     let dyn_h = height - top_s - bot_s;
-    let use_coarse = (dyn_h * cmp_w) > COARSE_THRESHOLD_PIXELS && cmp_w >= COARSE_STRIDE_X * 8;
+
+    // Build ROI luma slices (avoid copying if ROI spans the entire base_cmp_w).
+    let roi_lumas_owned: Option<Vec<Vec<f32>>> = if roi_x0 > 0 || roi_x1 < base_cmp_w {
+        Some(
+            full_lumas
+                .iter()
+                .map(|l| extract_luma_roi(l, base_cmp_w, height, roi_x0, roi_x1))
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let roi_lumas: &[Vec<f32>] = roi_lumas_owned.as_deref().unwrap_or(&full_lumas);
+
+    let use_coarse = (dyn_h * roi_w) > COARSE_THRESHOLD_PIXELS && roi_w >= COARSE_STRIDE_X * 8;
     let coarse_lumas: Option<(Vec<Vec<f32>>, usize)> = if use_coarse {
         let mut cw = 0usize;
-        let items: Vec<Vec<f32>> = lumas
+        let items: Vec<Vec<f32>> = roi_lumas
             .iter()
             .map(|l| {
-                let (d, w) = downsample_horiz(l, cmp_w, height, COARSE_STRIDE_X);
+                let (d, w) = downsample_horiz(l, roi_w, height, COARSE_STRIDE_X);
                 cw = w;
                 d
             })
@@ -371,21 +619,34 @@ pub fn stitch_frames(
 
     let min_overlap = config.min_overlap as usize;
     let min_shift = (config.min_shift as usize).max(1);
+    let max_mad = config.max_mad as f64;
+    let min_ncc = config.min_ncc as f64;
     let mut shifts: Vec<u32> = Vec::with_capacity(frames.len() - 1);
     let mut last_unique_idx = 0usize;
 
     for i in 1..frames.len() {
-        let prev = &lumas[last_unique_idx];
-        let next = &lumas[i];
+        let prev_roi = &roi_lumas[last_unique_idx];
+        let next_roi = &roi_lumas[i];
+        let prev_full = &full_lumas[last_unique_idx];
+        let next_full = &full_lumas[i];
 
-        let m0 = compute_overlap_metrics(prev, next, cmp_w, top_s, top_s, dyn_h);
-        if m0.mad == 0.0 && m0.var_p > MIN_VARIANCE {
+        let m0_roi = compute_overlap_metrics(prev_roi, next_roi, roi_w, top_s, top_s, dyn_h);
+        let m0_full = compute_overlap_metrics(prev_full, next_full, base_cmp_w, top_s, top_s, dyn_h);
+
+        if m0_full.mad == 0.0 && m0_full.var_p > MIN_VARIANCE {
+            shifts.push(0);
+            continue;
+        }
+        if m0_roi.mad == 0.0 && m0_roi.var_p > MIN_VARIANCE {
             shifts.push(0);
             continue;
         }
 
+        let full_unchanged =
+            compute_unchanged_ratio(prev_full, next_full, base_cmp_w, top_s, height - bot_s, 3.0);
+
         if dyn_h <= min_overlap {
-            if m0.mad <= STATIC_ROW_MAX_MAD && m0.var_p > MIN_VARIANCE && m0.ncc >= 0.99 {
+            if is_static_or_noisy_dup(m0_full, m0_roi, full_unchanged) {
                 shifts.push(0);
                 continue;
             }
@@ -404,47 +665,136 @@ pub fn stitch_frames(
             None => (None, None, 0),
         };
 
-        let primary = search_shift_range(
-            prev,
-            next,
+        // Stage A: Search on detected dynamic ROI with configured thresholds.
+        let mut matched = search_shift_two_stage(
+            prev_roi,
+            next_roi,
             pc_slice,
             nc_slice,
             cw,
-            cmp_w,
+            roi_w,
             height,
             top_s,
             bot_s,
             min_shift,
             max_shift,
-            config,
+            max_mad,
+            min_ncc,
         );
+        let mut active_m0 = m0_roi;
 
-        let matched = if let Some(hit) = primary {
-            Some(hit)
-        } else {
-            let fallback_end = min_shift.saturating_sub(1).min(max_shift);
-            search_shift_range(
-                prev,
-                next,
-                pc_slice,
-                nc_slice,
-                cw,
-                cmp_w,
+        // Stage B: If global ROI missed, try a per-pair horizontal ROI (handles transient sidebar
+        // changes or narrower dynamic sub-panes).
+        if matched.is_none() {
+            if let Some((px0, px1)) =
+                detect_pair_horizontal_roi(prev_full, next_full, base_cmp_w, top_s, height - bot_s)
+            {
+                if px0 != roi_x0 || px1 != roi_x1 {
+                    let pw = px1 - px0;
+                    let p_prev = extract_luma_roi(prev_full, base_cmp_w, height, px0, px1);
+                    let p_next = extract_luma_roi(next_full, base_cmp_w, height, px0, px1);
+                    let pair_use_coarse =
+                        (dyn_h * pw) > COARSE_THRESHOLD_PIXELS && pw >= COARSE_STRIDE_X * 8;
+                    let pair_hit = if pair_use_coarse {
+                        let (pc, pcw) = downsample_horiz(&p_prev, pw, height, COARSE_STRIDE_X);
+                        let (nc, _) = downsample_horiz(&p_next, pw, height, COARSE_STRIDE_X);
+                        search_shift_two_stage(
+                            &p_prev,
+                            &p_next,
+                            Some(&pc),
+                            Some(&nc),
+                            pcw,
+                            pw,
+                            height,
+                            top_s,
+                            bot_s,
+                            min_shift,
+                            max_shift,
+                            max_mad,
+                            min_ncc,
+                        )
+                    } else {
+                        search_shift_two_stage(
+                            &p_prev,
+                            &p_next,
+                            None,
+                            None,
+                            0,
+                            pw,
+                            height,
+                            top_s,
+                            bot_s,
+                            min_shift,
+                            max_shift,
+                            max_mad,
+                            min_ncc,
+                        )
+                    };
+                    if let Some(hit) = pair_hit {
+                        active_m0 = compute_overlap_metrics(&p_prev, &p_next, pw, top_s, top_s, dyn_h);
+                        matched = Some(hit);
+                    }
+                }
+            }
+        }
+
+        // Stage C: If ROI was narrower than full width and still missed, fallback to full width.
+        if matched.is_none() && roi_w < base_cmp_w {
+            let full_hit = search_shift_two_stage(
+                prev_full,
+                next_full,
+                None,
+                None,
+                0,
+                base_cmp_w,
                 height,
                 top_s,
                 bot_s,
-                1,
-                fallback_end,
-                config,
-            )
-        };
+                min_shift,
+                max_shift,
+                max_mad,
+                min_ncc,
+            );
+            if let Some(hit) = full_hit {
+                active_m0 = m0_full;
+                matched = Some(hit);
+            }
+        }
 
-        let is_near_dup =
-            m0.mad <= STATIC_ROW_MAX_MAD && m0.var_p > MIN_VARIANCE && m0.ncc >= 0.99;
+        // Stage D: Bounded relaxed retry for noisy real-world UI (e.g. cursor blink or subtle
+        // anti-aliasing shift inside the scrolling pane) — accept ONLY if clearly superior to shift 0.
+        if matched.is_none() {
+            let relaxed_mad = (max_mad * 1.4).max(14.0);
+            let relaxed_ncc = (min_ncc - 0.10).clamp(0.78, min_ncc);
+            if let Some((shift, m)) = search_shift_two_stage(
+                prev_roi,
+                next_roi,
+                pc_slice,
+                nc_slice,
+                cw,
+                roi_w,
+                height,
+                top_s,
+                bot_s,
+                min_shift,
+                max_shift,
+                relaxed_mad,
+                relaxed_ncc,
+            ) {
+                if m.ncc > m0_roi.ncc + 0.08 && m.mad < m0_roi.mad * 0.75 {
+                    active_m0 = m0_roi;
+                    matched = Some((shift, m));
+                }
+            }
+        }
+
+        let is_strict_near_dup = active_m0.mad <= STATIC_ROW_MAX_MAD
+            && active_m0.var_p > MIN_VARIANCE
+            && active_m0.ncc >= 0.99;
 
         match matched {
             Some((shift, m)) => {
-                if is_near_dup && m.mad >= m0.mad * 0.5 {
+                if is_strict_near_dup && m.mad >= active_m0.mad * 0.5 {
                     shifts.push(0);
                 } else {
                     shifts.push(shift as u32);
@@ -452,12 +802,12 @@ pub fn stitch_frames(
                 }
             }
             None => {
-                if is_near_dup {
+                if is_static_or_noisy_dup(m0_full, m0_roi, full_unchanged) {
                     shifts.push(0);
                 } else {
                     return Err(SnipletError::StitchFailed(format!(
-                        "failed to find confident overlap between frame {} and frame {i} (dyn_h={dyn_h}, shift_0 mad={:.2}, ncc={:.3}, var={:.2})",
-                        last_unique_idx, m0.mad, m0.ncc, m0.var_p
+                        "failed to find confident overlap between frame {} and frame {i} (dyn_h={dyn_h}, roi={roi_x0}..{roi_x1}, shift_0 mad={:.2}, ncc={:.3}, var={:.2})",
+                        last_unique_idx, m0_full.mad, m0_full.ncc, m0_full.var_p
                     )));
                 }
             }
@@ -517,8 +867,18 @@ fn frames_near_identical(a: &RgbaImageData, b: &RgbaImageData, scrollbar_margin:
     } else {
         w
     };
+    if cmp_w == 0 || h == 0 {
+        return true;
+    }
+
+    // Track overall MAD, per-quarter horizontal MAD (so narrow scrolling panes with wide static
+    // sidebars don't falsely trigger early stop), and fraction of noticeably changed pixels.
     let mut sum_abs = 0u64;
     let mut count = 0u64;
+    let mut changed_pixels = 0u64;
+    let mut bucket_sum = [0u64; 4];
+    let mut bucket_cnt = [0u64; 4];
+
     for y in 0..h {
         let row_off = y * w * 4;
         for x in 0..cmp_w {
@@ -526,14 +886,34 @@ fn frames_near_identical(a: &RgbaImageData, b: &RgbaImageData, scrollbar_margin:
             let dr = (a.pixels[p] as i32 - b.pixels[p] as i32).abs() as u64;
             let dg = (a.pixels[p + 1] as i32 - b.pixels[p + 1] as i32).abs() as u64;
             let db = (a.pixels[p + 2] as i32 - b.pixels[p + 2] as i32).abs() as u64;
-            sum_abs += dr + dg + db;
+            let d = dr + dg + db;
+            sum_abs += d;
             count += 3;
+            if d > 30 {
+                changed_pixels += 1;
+            }
+            let b_idx = ((x * 4) / cmp_w).min(3);
+            bucket_sum[b_idx] += d;
+            bucket_cnt[b_idx] += 3;
         }
     }
     if count == 0 {
         return true;
     }
-    (sum_abs as f64 / count as f64) <= 1.0
+    let overall = sum_abs as f64 / count as f64;
+    if overall > 1.2 {
+        return false;
+    }
+    let changed_ratio = changed_pixels as f64 / (h * cmp_w) as f64;
+    if changed_ratio > 0.015 {
+        return false;
+    }
+    for b_idx in 0..4 {
+        if bucket_cnt[b_idx] > 0 && (bucket_sum[b_idx] as f64 / bucket_cnt[b_idx] as f64) > 1.8 {
+            return false;
+        }
+    }
+    true
 }
 
 fn send_wheel_down(notches: i32) -> Result<(), SnipletError> {

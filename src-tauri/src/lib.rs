@@ -103,10 +103,12 @@ pub fn run() {
             commands::save_history_item,
             commands::pin_history_item,
             commands::open_history_for_annotation,
+            commands::export_history_annotated_cmd,
             commands::delete_history_item,
             commands::open_scroll_capture_mode,
             commands::trigger_region_capture_cmd,
             commands::trigger_fullscreen_capture_cmd,
+            commands::show_overlay_ready_cmd,
             commands::hide_overlay_cmd,
             commands::close_scroll_hud_cmd,
             commands::get_lifecycle_state,
@@ -160,9 +162,7 @@ pub fn run() {
                     }
                     HotkeyAction::OpenHistory => {
                         if let Some(main_win) = h.get_webview_window("main") {
-                            let _ = main_win.unminimize();
-                            let _ = main_win.show();
-                            let _ = main_win.set_focus();
+                            commands::show_main_window_clean(&main_win);
                         }
                     }
                 }
@@ -211,16 +211,12 @@ pub fn run() {
                     }
                     "open_history" => {
                         if let Some(main_win) = handle.get_webview_window("main") {
-                            let _ = main_win.unminimize();
-                            let _ = main_win.show();
-                            let _ = main_win.set_focus();
+                            commands::show_main_window_clean(&main_win);
                         }
                     }
                     "open_settings" => {
                         if let Some(main_win) = handle.get_webview_window("main") {
-                            let _ = main_win.unminimize();
-                            let _ = main_win.show();
-                            let _ = main_win.set_focus();
+                            commands::show_main_window_clean(&main_win);
                         }
                         let _ = handle.emit_to("main", "sniplet://open-settings", ());
                     }

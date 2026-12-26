@@ -10,14 +10,15 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    GlobalFree, GENERIC_READ, GENERIC_WRITE, HGLOBAL, HWND, RECT, RPC_E_CHANGED_MODE, S_FALSE,
-    S_OK,
+    GlobalFree, GENERIC_READ, GENERIC_WRITE, HGLOBAL, HWND, LPARAM, POINT, RECT,
+    RPC_E_CHANGED_MODE, S_FALSE, S_OK,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_BITFIELDS, BI_RGB, CAPTUREBLT,
-    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_BITFIELDS, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+    HMONITOR, MONITORINFO, SRCCOPY,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
@@ -43,16 +44,17 @@ use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_R4,
 };
 use windows::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, EnumWindows, GetSystemMetrics, GetWindowRect,
+    CreateWindowExW, DestroyWindow, EnumWindows, GetCursorPos, GetSystemMetrics, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    WINDOW_EX_STYLE, WINDOW_STYLE,
+    IsWindowVisible, MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
-use crate::types::{ImageFormat, RectI32, RgbaImageData, SnipletError, WindowInfo};
+use crate::types::{ImageFormat, MonitorInfo, RectI32, RgbaImageData, SnipletError, WindowInfo};
 
 static DPI_INIT: Once = Once::new();
 
@@ -193,6 +195,164 @@ pub fn virtual_screen_rect() -> Result<RectI32, SnipletError> {
             height: cy as u32,
         })
     }
+}
+
+fn rect_from_win32(r: RECT) -> Option<RectI32> {
+    let w = r.right.saturating_sub(r.left);
+    let h = r.bottom.saturating_sub(r.top);
+    if w <= 0 || h <= 0 {
+        None
+    } else {
+        Some(RectI32 {
+            x: r.left,
+            y: r.top,
+            width: w as u32,
+            height: h as u32,
+        })
+    }
+}
+
+unsafe extern "system" fn enum_monitors_proc(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _lprect: *mut RECT,
+    lparam: LPARAM,
+) -> windows::core::BOOL {
+    let monitors = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(hmonitor, &mut mi).as_bool() {
+        return true.into();
+    }
+    let Some(rect) = rect_from_win32(mi.rcMonitor) else {
+        return true.into();
+    };
+    let work_area = rect_from_win32(mi.rcWork).unwrap_or(rect);
+
+    let mut dpi_x: u32 = 96;
+    let mut dpi_y: u32 = 96;
+    let scale_factor = if GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+        .is_ok()
+        && dpi_x > 0
+    {
+        (dpi_x as f64) / 96.0
+    } else {
+        1.0
+    };
+
+    let is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    monitors.push(MonitorInfo {
+        rect,
+        work_area,
+        scale_factor,
+        is_primary,
+    });
+    true.into()
+}
+
+pub fn enumerate_monitors() -> Vec<MonitorInfo> {
+    ensure_per_monitor_v2_dpi();
+    let mut monitors: Vec<MonitorInfo> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitors_proc),
+            LPARAM(&mut monitors as *mut Vec<MonitorInfo> as isize),
+        );
+    }
+    monitors
+}
+
+pub fn current_cursor_pos() -> Option<[i32; 2]> {
+    ensure_per_monitor_v2_dpi();
+    let mut pt = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut pt).is_ok() {
+            Some([pt.x, pt.y])
+        } else {
+            None
+        }
+    }
+}
+
+pub fn monitor_index_for_point(monitors: &[MonitorInfo], pt: [i32; 2]) -> Option<usize> {
+    let px = pt[0] as i64;
+    let py = pt[1] as i64;
+    monitors.iter().position(|m| {
+        let left = m.rect.x as i64;
+        let top = m.rect.y as i64;
+        let right = left + m.rect.width as i64;
+        let bottom = top + m.rect.height as i64;
+        px >= left && px < right && py >= top && py < bottom
+    })
+}
+
+fn select_monitor_for_rect(monitors: &[MonitorInfo], rect: RectI32) -> Option<MonitorInfo> {
+    if monitors.is_empty() {
+        return None;
+    }
+
+    let mut best_overlap: Option<(u64, MonitorInfo)> = None;
+    for &m in monitors {
+        if let Some(inter) = intersect_rects(rect, m.rect) {
+            let area = (inter.width as u64) * (inter.height as u64);
+            if best_overlap.map_or(true, |(best_a, _)| area > best_a) {
+                best_overlap = Some((area, m));
+            }
+        }
+    }
+    if let Some((_, m)) = best_overlap {
+        return Some(m);
+    }
+
+    // Fallback: monitor nearest to rect center.
+    let cx = rect.x as i64 + (rect.width as i64) / 2;
+    let cy = rect.y as i64 + (rect.height as i64) / 2;
+    monitors
+        .iter()
+        .copied()
+        .min_by_key(|m| {
+            let left = m.rect.x as i64;
+            let top = m.rect.y as i64;
+            let right = left + (m.rect.width as i64).saturating_sub(1);
+            let bottom = top + (m.rect.height as i64).saturating_sub(1);
+            let dx = if cx < left {
+                left - cx
+            } else if cx > right {
+                cx - right
+            } else {
+                0
+            };
+            let dy = if cy < top {
+                top - cy
+            } else if cy > bottom {
+                cy - bottom
+            } else {
+                0
+            };
+            (dx as i128) * (dx as i128) + (dy as i128) * (dy as i128)
+        })
+}
+
+pub fn monitor_for_rect(rect: RectI32) -> Option<MonitorInfo> {
+    let monitors = enumerate_monitors();
+    select_monitor_for_rect(&monitors, rect)
+}
+
+pub fn capture_monitor(monitor: &MonitorInfo) -> Result<(RectI32, RgbaImageData), SnipletError> {
+    ensure_per_monitor_v2_dpi();
+    let vrect = virtual_screen_rect()?;
+    let target = intersect_rects(monitor.rect, vrect).ok_or_else(|| {
+        SnipletError::InvalidArgument(format!(
+            "monitor rect ({}, {}, {}x{}) does not intersect virtual screen",
+            monitor.rect.x, monitor.rect.y, monitor.rect.width, monitor.rect.height
+        ))
+    })?;
+    let img = capture_region(target)?;
+    Ok((target, img))
 }
 
 fn intersect_rects(a: RectI32, b: RectI32) -> Option<RectI32> {
@@ -1810,5 +1970,87 @@ mod tests {
         assert!(high_len > low_len, "q100 ({high_len}) should exceed q50 ({low_len})");
         let loaded = load_image(&low_path).unwrap();
         assert_eq!((loaded.width, loaded.height), (160, 120));
+    }
+
+    #[test]
+    fn monitor_point_and_rect_selection_handles_dual_monitors() {
+        let monitors = vec![
+            MonitorInfo {
+                rect: RectI32 {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                work_area: RectI32 {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1040,
+                },
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            MonitorInfo {
+                rect: RectI32 {
+                    x: 1920,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                },
+                work_area: RectI32 {
+                    x: 1920,
+                    y: 0,
+                    width: 2560,
+                    height: 1400,
+                },
+                scale_factor: 1.25,
+                is_primary: false,
+            },
+        ];
+
+        assert_eq!(monitor_index_for_point(&monitors, [100, 100]), Some(0));
+        assert_eq!(monitor_index_for_point(&monitors, [1919, 1079]), Some(0));
+        assert_eq!(monitor_index_for_point(&monitors, [1920, 100]), Some(1));
+        assert_eq!(monitor_index_for_point(&monitors, [4479, 1439]), Some(1));
+        assert_eq!(monitor_index_for_point(&monitors, [-10, 50]), None);
+
+        // Rect mostly on secondary monitor
+        let m = select_monitor_for_rect(
+            &monitors,
+            RectI32 {
+                x: 1900,
+                y: 200,
+                width: 400,
+                height: 300,
+            },
+        )
+        .unwrap();
+        assert!(!m.is_primary);
+        assert_eq!(m.rect.x, 1920);
+
+        // Offscreen rect falls back to nearest monitor
+        let nearest = select_monitor_for_rect(
+            &monitors,
+            RectI32 {
+                x: -500,
+                y: 100,
+                width: 100,
+                height: 100,
+            },
+        )
+        .unwrap();
+        assert!(nearest.is_primary);
+    }
+
+    #[test]
+    fn enumerate_monitors_and_cursor_pos_smoke() {
+        let monitors = enumerate_monitors();
+        assert!(!monitors.is_empty(), "expected at least one display monitor");
+        assert!(monitors.iter().all(|m| m.rect.width > 0 && m.rect.height > 0 && m.scale_factor > 0.0));
+        let (rect, img) = capture_monitor(&monitors[0]).unwrap();
+        assert_eq!(img.width, rect.width);
+        assert_eq!(img.height, rect.height);
+        let _ = current_cursor_pos();
     }
 }

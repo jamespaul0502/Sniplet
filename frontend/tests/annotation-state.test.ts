@@ -2,14 +2,24 @@ import { describe, expect, it } from 'vitest';
 import {
   AnnotationState,
   TOOL_KINDS,
+  computeToolbarPosition,
+  getOpBounds,
+  getOpHandlePositions,
+  getRotateHandleDistance,
   hexToRgba,
+  hitTestHandle,
+  hitTestOp,
+  hitTestRectHandle,
   normalizeRect,
   renderAnnotations,
+  resizeRectByHandle,
+  resolveMonitorClientBounds,
   rgbaToCss,
+  transformOp,
   translateOpToCrop,
   type Canvas2DLike,
 } from '../src/lib/annotation-state';
-import type { AnnotationOp } from '../src/types/sniplet';
+import type { AnnotationOp, MonitorInfo, Rect } from '../src/types/sniplet';
 
 function createMockCanvasContext(width: number, height: number) {
   const calls: Array<unknown[]> = [];
@@ -37,6 +47,12 @@ function createMockCanvasContext(width: number, height: number) {
     },
     restore() {
       calls.push(['restore']);
+    },
+    translate(x, y) {
+      calls.push(['translate', x, y]);
+    },
+    rotate(angle) {
+      calls.push(['rotate', angle]);
     },
     beginPath() {
       calls.push(['beginPath']);
@@ -162,7 +178,77 @@ describe('annotation-state', () => {
     expect(state.canRedo()).toBe(false);
   });
 
-  it('toBackendOps translates all 6 tools relative to crop origin with RGBA colors', () => {
+  it('AnnotationState.replaceAt and removeAt snapshot full history for undo/redo', () => {
+    const state = new AnnotationState();
+    const r0: AnnotationOp = {
+      kind: 'rect',
+      x: 10,
+      y: 20,
+      width: 50,
+      height: 30,
+      color: '#ef4444',
+      stroke_width: 2,
+      filled: false,
+    };
+    const t0: AnnotationOp = {
+      kind: 'text',
+      x: 100,
+      y: 120,
+      text: 'Hello',
+      color: '#ffffff',
+      font_size: 20,
+    };
+    state.push(r0);
+    state.push(t0);
+
+    // Out-of-bounds guards
+    expect(state.replaceAt(-1, r0)).toBe(false);
+    expect(state.replaceAt(99, r0)).toBe(false);
+    expect(state.removeAt(-1)).toBeNull();
+    expect(state.removeAt(99)).toBeNull();
+
+    // Move + rotate rect via replaceAt
+    const rMoved: AnnotationOp = { ...r0, x: 45, y: 65, rotation: Math.PI / 4 };
+    expect(state.replaceAt(0, rMoved)).toBe(true);
+    const afterMove = state.getOps()[0];
+    expect(afterMove.kind === 'rect' && afterMove.x).toBe(45);
+    expect(afterMove.kind === 'rect' && afterMove.rotation).toBeCloseTo(Math.PI / 4, 6);
+
+    // Remove text via removeAt
+    const removed = state.removeAt(1);
+    expect(removed?.kind).toBe('text');
+    expect(state.count()).toBe(1);
+
+    // Undo delete restores text
+    state.undo();
+    expect(state.count()).toBe(2);
+    expect(state.getOps()[1].kind).toBe('text');
+
+    // Undo replaceAt restores original rect position and zero rotation
+    state.undo();
+    const restoredRect = state.getOps()[0];
+    expect(restoredRect.kind === 'rect' && restoredRect.x).toBe(10);
+    expect(restoredRect.kind === 'rect' && (restoredRect.rotation ?? 0)).toBe(0);
+
+    // Redo replaceAt reapplies move + rotation
+    state.redo();
+    const redoneRect = state.getOps()[0];
+    expect(redoneRect.kind === 'rect' && redoneRect.x).toBe(45);
+    expect(redoneRect.kind === 'rect' && redoneRect.rotation).toBeCloseTo(Math.PI / 4, 6);
+
+    // Redo delete removes text again
+    state.redo();
+    expect(state.count()).toBe(1);
+
+    // Remove the last remaining op: count is 0, but canUndo() MUST remain true!
+    state.removeAt(0);
+    expect(state.count()).toBe(0);
+    expect(state.canUndo()).toBe(true);
+    state.undo();
+    expect(state.count()).toBe(1);
+  });
+
+  it('toBackendOps translates all 6 tools relative to crop origin with RGBA colors and rotation', () => {
     const state = new AnnotationState();
     state.push({ kind: 'rect', x: 110, y: 220, width: 40, height: 20, color: '#ff0080', stroke_width: 3, filled: false });
     state.push({ kind: 'arrow', x1: 120, y1: 230, x2: 180, y2: 260, color: '#0f0', stroke_width: 4 });
@@ -181,6 +267,25 @@ describe('annotation-state', () => {
       { kind: 'blur', x: 50, y: 60, width: 16, height: 16, radius: 4 },
     ]);
 
+    // Non-zero rotation is preserved on rect, brush, and text
+    const rotRect = translateOpToCrop(
+      { kind: 'rect', x: 110, y: 220, width: 40, height: 20, color: '#ff0000', stroke_width: 2, filled: false, rotation: 0.5 },
+      { x: 100, y: 200 },
+    );
+    expect(rotRect.kind === 'rect' && rotRect.rotation).toBeCloseTo(0.5, 6);
+
+    const rotBrush = translateOpToCrop(
+      { kind: 'brush', points: [[110, 220], [130, 240]], color: '#00ff00', stroke_width: 3, rotation: -0.75 },
+      { x: 100, y: 200 },
+    );
+    expect(rotBrush.kind === 'brush' && rotBrush.rotation).toBeCloseTo(-0.75, 6);
+
+    const rotText = translateOpToCrop(
+      { kind: 'text', x: 110, y: 220, text: 'Rot', color: '#0000ff', font_size: 18, rotation: Math.PI / 6 },
+      { x: 100, y: 200 },
+    );
+    expect(rotText.kind === 'text' && rotText.rotation).toBeCloseTo(Math.PI / 6, 6);
+
     expect(normalizeRect(50, 80, 10, 30)).toEqual({ x: 10, y: 30, width: 40, height: 50 });
     expect(hexToRgba('#abc', 128)).toEqual([170, 187, 204, 128]);
     expect(rgbaToCss([255, 0, 0, 255])).toBe('rgba(255, 0, 0, 1.0000)');
@@ -189,7 +294,7 @@ describe('annotation-state', () => {
     );
   });
 
-  it('renderAnnotations executes all 6 tools and updates canvas pixel regions for mosaic/blur', () => {
+  it('renderAnnotations executes all 6 tools, applies rotation transforms, and updates mosaic/blur pixels', () => {
     const ctx = createMockCanvasContext(100, 100);
     const originalBacking = new Uint8ClampedArray(ctx.backing);
 
@@ -209,10 +314,308 @@ describe('annotation-state', () => {
     expect(ctx.calls.some((c) => c[0] === 'stroke')).toBe(true);
     expect(ctx.calls.some((c) => c[0] === 'fillText' && c[1] === 'OK')).toBe(true);
     expect(ctx.calls.filter((c) => c[0] === 'putImageData').length).toBe(2);
+    // Zero-rotation fast path does not call rotate
+    expect(ctx.calls.some((c) => c[0] === 'rotate')).toBe(false);
 
     const tileR = ctx.backing[(10 * 100 + 60) * 4];
     expect(ctx.backing[(17 * 100 + 67) * 4]).toBe(tileR);
     expect(ctx.backing[0]).toBe(originalBacking[0]);
+
+    // Rotated rect, brush, and text invoke translate + rotate around center
+    const rotCtx = createMockCanvasContext(100, 100);
+    renderAnnotations(rotCtx, null, [
+      { kind: 'rect', x: 20, y: 20, width: 40, height: 20, color: '#ff0000', stroke_width: 2, filled: false, rotation: Math.PI / 4 },
+      { kind: 'brush', points: [[10, 10], [30, 30]], color: '#00ff00', stroke_width: 3, rotation: -0.4 },
+      { kind: 'text', x: 40, y: 40, text: 'Spin', color: '#ffffff', font_size: 16, rotation: 0.8 },
+    ]);
+    const rotateCalls = rotCtx.calls.filter((c) => c[0] === 'rotate');
+    expect(rotateCalls.length).toBe(3);
+    expect(rotateCalls[0][1]).toBeCloseTo(Math.PI / 4, 6);
+    expect(rotateCalls[1][1]).toBeCloseTo(-0.4, 6);
+    expect(rotateCalls[2][1]).toBeCloseTo(0.8, 6);
+    expect(rotCtx.calls.some((c) => c[0] === 'translate' && c[1] === 40 && c[2] === 30)).toBe(true);
+  });
+
+  it('getOpBounds computes exact bounds and center for all 6 annotation kinds', () => {
+    expect(
+      getOpBounds({ kind: 'rect', x: 10, y: 20, width: 100, height: 60, color: '#f00', stroke_width: 2, filled: false, rotation: 0.5 }),
+    ).toEqual({ x: 10, y: 20, width: 100, height: 60, cx: 60, cy: 50, rotation: 0.5 });
+
+    expect(
+      getOpBounds({ kind: 'arrow', x1: 80, y1: 60, x2: 20, y2: 10, color: '#0f0', stroke_width: 3 }),
+    ).toEqual({ x: 20, y: 10, width: 60, height: 50, cx: 50, cy: 35, rotation: 0 });
+
+    expect(
+      getOpBounds({ kind: 'brush', points: [[10, 40], [50, 10], [30, 70]], color: '#00f', stroke_width: 4, rotation: -0.2 }),
+    ).toEqual({ x: 10, y: 10, width: 40, height: 60, cx: 30, cy: 40, rotation: -0.2 });
+
+    const tb = getOpBounds({ kind: 'text', x: 50, y: 60, text: '测试AB', color: '#fff', font_size: 20, rotation: 0.3 });
+    expect(tb.x).toBe(50);
+    expect(tb.y).toBe(60);
+    expect(tb.width).toBeGreaterThanOrEqual(60);
+    expect(tb.height).toBeGreaterThanOrEqual(25);
+    expect(tb.cx).toBe(tb.x + tb.width / 2);
+    expect(tb.cy).toBe(tb.y + tb.height / 2);
+    expect(tb.rotation).toBeCloseTo(0.3, 6);
+
+    expect(getOpBounds({ kind: 'mosaic', x: 5, y: 15, width: 30, height: 20, block_size: 8 })).toEqual({
+      x: 5,
+      y: 15,
+      width: 30,
+      height: 20,
+      cx: 20,
+      cy: 25,
+      rotation: 0,
+    });
+    expect(getOpBounds({ kind: 'blur', x: 8, y: 12, width: 40, height: 50, radius: 6 })).toEqual({
+      x: 8,
+      y: 12,
+      width: 40,
+      height: 50,
+      cx: 28,
+      cy: 37,
+      rotation: 0,
+    });
+  });
+
+  it('hitTestOp accurately detects hits and misses including rotated rect, brush, text, and arrow', () => {
+    // 100x20 horizontal rect centered at (150, 110), rotated 90 degrees -> becomes 20x100 vertical rect!
+    const rotatedRect: AnnotationOp = {
+      kind: 'rect',
+      x: 100,
+      y: 100,
+      width: 100,
+      height: 20,
+      color: '#ef4444',
+      stroke_width: 2,
+      filled: false,
+      rotation: Math.PI / 2,
+    };
+    // Center is (150, 110). After 90deg rotation, (150, 155) is inside rotated rect, while (195, 110) is outside!
+    expect(hitTestOp(rotatedRect, { x: 150, y: 155 }, 4)).toBe(true);
+    expect(hitTestOp(rotatedRect, { x: 195, y: 110 }, 4)).toBe(false);
+
+    // Arrow from (10, 10) to (110, 110)
+    const arrow: AnnotationOp = { kind: 'arrow', x1: 10, y1: 10, x2: 110, y2: 110, color: '#22c55e', stroke_width: 4 };
+    expect(hitTestOp(arrow, { x: 60, y: 60 }, 6)).toBe(true);
+    expect(hitTestOp(arrow, { x: 60, y: 10 }, 6)).toBe(false);
+
+    // Rotated horizontal brush stroke (0,50)->(100,50) rotated 90deg around (50,50) becomes vertical (50,0)->(50,100)
+    const rotatedBrush: AnnotationOp = {
+      kind: 'brush',
+      points: [[0, 50], [100, 50]],
+      color: '#3b82f6',
+      stroke_width: 4,
+      rotation: Math.PI / 2,
+    };
+    expect(hitTestOp(rotatedBrush, { x: 50, y: 90 }, 6)).toBe(true);
+    expect(hitTestOp(rotatedBrush, { x: 90, y: 50 }, 6)).toBe(false);
+
+    // Rotated text
+    const rotatedText: AnnotationOp = {
+      kind: 'text',
+      x: 100,
+      y: 100,
+      text: 'Sniplet',
+      color: '#ffffff',
+      font_size: 20,
+      rotation: Math.PI / 2,
+    };
+    const tb = getOpBounds(rotatedText);
+    expect(hitTestOp(rotatedText, { x: tb.cx, y: tb.cy + tb.width / 2 - 4 }, 4)).toBe(true);
+    expect(hitTestOp(rotatedText, { x: tb.cx + 80, y: tb.cy }, 4)).toBe(false);
+  });
+
+  it('hitTestHandle detects arrow endpoints, 8 resize handles, rotate knob (even rotated), and move body', () => {
+    const arrow: AnnotationOp = { kind: 'arrow', x1: 20, y1: 30, x2: 120, y2: 80, color: '#ef4444', stroke_width: 4 };
+    expect(hitTestHandle(arrow, { x: 20, y: 30 }, 8)).toBe('start');
+    expect(hitTestHandle(arrow, { x: 120, y: 80 }, 8)).toBe('end');
+    expect(hitTestHandle(arrow, { x: 70, y: 55 }, 8)).toBe('move');
+    expect(hitTestHandle(arrow, { x: 10, y: 200 }, 8)).toBeNull();
+
+    const rect: AnnotationOp = {
+      kind: 'rect',
+      x: 100,
+      y: 100,
+      width: 120,
+      height: 80,
+      color: '#3b82f6',
+      stroke_width: 2,
+      filled: false,
+      rotation: Math.PI / 4,
+    };
+    const handles = getOpHandlePositions(rect, 8);
+    expect(handles.rotate).toBeDefined();
+    for (const key of ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w', 'rotate'] as const) {
+      const pos = handles[key]!;
+      expect(hitTestHandle(rect, pos, 8)).toBe(key);
+    }
+    expect(hitTestHandle(rect, { x: 160, y: 140 }, 8)).toBe('move');
+    expect(hitTestHandle(rect, { x: 400, y: 400 }, 8)).toBeNull();
+
+    // Mosaic has 8 resize handles + move, no rotate handle
+    const mosaic: AnnotationOp = { kind: 'mosaic', x: 50, y: 50, width: 60, height: 40, block_size: 8 };
+    const mHandles = getOpHandlePositions(mosaic, 8);
+    expect(mHandles.rotate).toBeUndefined();
+    expect(hitTestHandle(mosaic, { x: 80, y: 50 - getRotateHandleDistance(8) }, 8)).toBeNull();
+    expect(hitTestHandle(mosaic, { x: 110, y: 90 }, 8)).toBe('se');
+  });
+
+  it('transformOp handles move, resize with min-size, rotated resize, rotate angle, and arrow endpoint drag', () => {
+    // 1. Move rect
+    const rect: AnnotationOp = { kind: 'rect', x: 100, y: 100, width: 80, height: 60, color: '#f00', stroke_width: 2, filled: false };
+    const moved = transformOp(rect, 'move', { x: 120, y: 120 }, { x: 150, y: 145 });
+    expect(moved.kind === 'rect' && { x: moved.x, y: moved.y, width: moved.width, height: moved.height }).toEqual({
+      x: 130,
+      y: 125,
+      width: 80,
+      height: 60,
+    });
+
+    // 2. Resize SE & NW with min-size clamp
+    const resizedSe = transformOp(rect, 'se', { x: 180, y: 160 }, { x: 220, y: 200 });
+    expect(resizedSe.kind === 'rect' && { x: resizedSe.x, y: resizedSe.y, width: resizedSe.width, height: resizedSe.height }).toEqual({
+      x: 100,
+      y: 100,
+      width: 120,
+      height: 100,
+    });
+    const clampedMin = transformOp(rect, 'se', { x: 180, y: 160 }, { x: 50, y: 50 });
+    expect(clampedMin.kind === 'rect' && clampedMin.width).toBeGreaterThanOrEqual(8);
+    expect(clampedMin.kind === 'rect' && clampedMin.height).toBeGreaterThanOrEqual(8);
+
+    // 3. Rotate rect by +90 degrees from top-center knob
+    const rotDist = getRotateHandleDistance(8);
+    const rotated = transformOp(
+      rect,
+      'rotate',
+      { x: 140, y: 100 - rotDist },
+      { x: 140 + rotDist, y: 130 },
+    );
+    expect(rotated.kind === 'rect' && rotated.rotation).toBeCloseTo(Math.PI / 2, 2);
+
+    // 4. Arrow endpoint drag + move
+    const arrow: AnnotationOp = { kind: 'arrow', x1: 10, y1: 20, x2: 110, y2: 70, color: '#0f0', stroke_width: 3 };
+    const arrowEnd = transformOp(arrow, 'end', { x: 110, y: 70 }, { x: 150, y: 90 });
+    expect(arrowEnd.kind === 'arrow' && [arrowEnd.x1, arrowEnd.y1, arrowEnd.x2, arrowEnd.y2]).toEqual([10, 20, 150, 90]);
+    const arrowStart = transformOp(arrow, 'start', { x: 10, y: 20 }, { x: 30, y: 40 });
+    expect(arrowStart.kind === 'arrow' && [arrowStart.x1, arrowStart.y1, arrowStart.x2, arrowStart.y2]).toEqual([30, 40, 110, 70]);
+
+    // 5. Brush resize scales points proportionally
+    const brush: AnnotationOp = { kind: 'brush', points: [[10, 10], [50, 30]], color: '#00f', stroke_width: 3 };
+    const brushScaled = transformOp(brush, 'se', { x: 50, y: 30 }, { x: 90, y: 50 });
+    expect(brushScaled.kind === 'brush' && brushScaled.points).toEqual([[10, 10], [90, 50]]);
+
+    // 6. Text resize adjusts font_size cleanly
+    const text: AnnotationOp = { kind: 'text', x: 50, y: 50, text: 'Sniplet', color: '#fff', font_size: 20 };
+    const tb = getOpBounds(text);
+    const textBigger = transformOp(text, 's', { x: tb.cx, y: tb.y + tb.height }, { x: tb.cx, y: tb.y + tb.height * 2 });
+    expect(textBigger.kind === 'text' && textBigger.font_size).toBeGreaterThan(20);
+  });
+
+  it('hitTestRectHandle and resizeRectByHandle support 8-handle selection resizing and border dragging', () => {
+    const sel: Rect = { x: 100, y: 100, width: 200, height: 150 };
+    expect(hitTestRectHandle(sel, { x: 100, y: 100 }, 8)).toBe('nw');
+    expect(hitTestRectHandle(sel, { x: 200, y: 100 }, 8)).toBe('n');
+    expect(hitTestRectHandle(sel, { x: 300, y: 250 }, 8)).toBe('se');
+    expect(hitTestRectHandle(sel, { x: 150, y: 100 }, 8)).toBe('move');
+    expect(hitTestRectHandle(sel, { x: 200, y: 175 }, 8)).toBeNull();
+
+    // Resize NW clamped to canvas (0, 0)
+    expect(resizeRectByHandle(sel, 'nw', -150, -120, 1920, 1080, 6)).toEqual({
+      x: 0,
+      y: 0,
+      width: 300,
+      height: 250,
+    });
+    // Min size 6x6 enforced
+    expect(resizeRectByHandle(sel, 'se', -500, -500, 1920, 1080, 6)).toEqual({
+      x: 100,
+      y: 100,
+      width: 6,
+      height: 6,
+    });
+    // Move clamped inside canvas
+    expect(resizeRectByHandle(sel, 'move', 2000, -300, 1920, 1080, 6)).toEqual({
+      x: 1720,
+      y: 0,
+      width: 200,
+      height: 150,
+    });
+  });
+
+  it('multi-monitor safe toolbar positioning keeps toolbar strictly inside shorter secondary monitor and fullscreen work_area', () => {
+    // Primary monitor: 2560x1440 (work_area height 1400)
+    // Secondary shorter monitor on right: 1920x1080 (work_area height 1040)
+    // Virtual desktop: 4480x1440 -> below y=1080 on right monitor is invisible black dead zone!
+    const monitors: MonitorInfo[] = [
+      {
+        rect: { x: 0, y: 0, width: 2560, height: 1440 },
+        work_area: { x: 0, y: 0, width: 2560, height: 1400 },
+        scale_factor: 1,
+        is_primary: true,
+      },
+      {
+        rect: { x: 2560, y: 0, width: 1920, height: 1080 },
+        work_area: { x: 2560, y: 0, width: 1920, height: 1040 },
+        scale_factor: 1,
+        is_primary: false,
+      },
+    ];
+    const virtualBounds: Rect = { x: 0, y: 0, width: 4480, height: 1440 };
+    const canvasClient = { left: 0, top: 0, width: 4480, height: 1440 };
+
+    // Case 1: Selection near bottom of shorter secondary monitor (y: 800..1080)
+    const selNearBottom: Rect = { x: 3000, y: 800, width: 600, height: 280 };
+    const safe2 = resolveMonitorClientBounds(
+      selNearBottom,
+      virtualBounds,
+      4480,
+      1440,
+      canvasClient,
+      monitors,
+      1,
+      4480,
+      1440,
+    );
+    expect(safe2).toEqual({ left: 2560, top: 0, width: 1920, height: 1040 });
+
+    const tbPos = computeToolbarPosition(
+      { left: 3000, top: 800, width: 600, height: 280 },
+      { width: 520, height: 42 },
+      safe2,
+      'right',
+      8,
+    );
+    // Must flip ABOVE selection (not into dead black space y > 1040!)
+    expect(tbPos.top + 42).toBeLessThanOrEqual(1040 - 8);
+    expect(tbPos.top).toBe(800 - 42 - 10);
+    expect(tbPos.left).toBeGreaterThanOrEqual(2560 + 8);
+
+    // Case 2: Fullscreen selection on Monitor 2 (0..1920 x 0..1080)
+    const fullSel: Rect = { x: 2560, y: 0, width: 1920, height: 1080 };
+    const safeFull = resolveMonitorClientBounds(
+      fullSel,
+      virtualBounds,
+      4480,
+      1440,
+      canvasClient,
+      monitors,
+      1,
+      4480,
+      1440,
+    );
+    const fullPos = computeToolbarPosition(
+      { left: 2560, top: 0, width: 1920, height: 1080 },
+      { width: 520, height: 42 },
+      safeFull,
+      'right',
+      8,
+    );
+    // Must sit inside bottom-center of Monitor 2's work_area!
+    expect(fullPos.top).toBe(1040 - 42 - 16);
+    expect(fullPos.left).toBe(Math.round(2560 + (1920 - 520) / 2));
+    expect(fullPos.top + 42).toBeLessThanOrEqual(1040);
   });
 
   it('blur uses O(1) sliding window across small, large, and huge radii without hanging', () => {

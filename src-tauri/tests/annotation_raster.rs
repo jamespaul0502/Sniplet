@@ -52,6 +52,7 @@ fn all_six_annotation_tools_modify_expected_target_pixels() {
         color: [255, 0, 0, 255],
         stroke_width: 2,
         filled: false,
+        rotation: 0.0,
     };
     let rect_img = rasterize(&base, &[rect_op]);
     assert_eq!(px(&rect_img, 10, 12), [255, 0, 0, 255]);
@@ -67,6 +68,7 @@ fn all_six_annotation_tools_modify_expected_target_pixels() {
         color: [0, 200, 50, 255],
         stroke_width: 1,
         filled: true,
+        rotation: 0.0,
     };
     let filled_img = rasterize(&base, &[filled_rect]);
     assert_eq!(px(&filled_img, 20, 19), [0, 200, 50, 255]);
@@ -91,6 +93,7 @@ fn all_six_annotation_tools_modify_expected_target_pixels() {
         points: vec![(15.0, 95.0), (45.0, 95.0), (75.0, 125.0)],
         color: [255, 220, 0, 255],
         stroke_width: 6,
+        rotation: 0.0,
     };
     let brush_img = rasterize(&base, &[brush_op]);
     assert_eq!(px(&brush_img, 30, 95), [255, 220, 0, 255]);
@@ -104,6 +107,7 @@ fn all_six_annotation_tools_modify_expected_target_pixels() {
         text: "SNIPLET".into(),
         color: [255, 40, 160, 255],
         font_size: 24,
+        rotation: 0.0,
     };
     let text_img = rasterize(&base, &[text_op]);
     let mut changed_in_text_box = 0usize;
@@ -129,6 +133,7 @@ fn all_six_annotation_tools_modify_expected_target_pixels() {
             text: String::new(),
             color: [255, 0, 0, 255],
             font_size: 20,
+            rotation: 0.0,
         }],
     );
     assert_eq!(noop_text.pixels, base.pixels);
@@ -193,6 +198,7 @@ fn annotation_stack_undo_restores_exact_bytes_and_redo_reapplies() {
             color: [255, 0, 0, 255],
             stroke_width: 2,
             filled: false,
+            rotation: 0.0,
         },
         AnnotationOp::Arrow {
             x1: 20,
@@ -206,6 +212,7 @@ fn annotation_stack_undo_restores_exact_bytes_and_redo_reapplies() {
             points: vec![(10.0, 80.0), (50.0, 90.0)],
             color: [0, 0, 255, 255],
             stroke_width: 4,
+            rotation: 0.0,
         },
         AnnotationOp::Text {
             x: 15,
@@ -213,6 +220,7 @@ fn annotation_stack_undo_restores_exact_bytes_and_redo_reapplies() {
             text: "TEST".into(),
             color: [255, 255, 255, 255],
             font_size: 18,
+            rotation: 0.0,
         },
         AnnotationOp::Mosaic {
             x: 100,
@@ -275,9 +283,160 @@ fn annotation_stack_undo_restores_exact_bytes_and_redo_reapplies() {
         color: [10, 20, 30, 255],
         stroke_width: 1,
         filled: true,
+        rotation: 0.0,
     });
     assert!(!stack.can_redo());
 
     stack.clear();
     assert_eq!(rasterize(&base, stack.ops()).pixels, base.pixels);
+}
+
+#[test]
+fn rotated_rect_brush_and_text_modify_expected_rotated_pixels_and_undo_restores_exact_bytes() {
+    let base = build_textured_base(240, 200);
+    let mut stack = AnnotationStack::new();
+
+    // 1. Wide horizontal filled rect rotated 90 degrees (PI/2) around its center (120, 100):
+    // Unrotated span: x in [70..170), y in [92..108) -> center (120, 100), half-extents (50, 8).
+    // Rotated 90 deg -> vertical bar: x in [112..128), y in [50..150).
+    let rot_rect = AnnotationOp::Rect {
+        x: 70,
+        y: 92,
+        width: 100,
+        height: 16,
+        color: [255, 30, 30, 255],
+        stroke_width: 2,
+        filled: true,
+        rotation: std::f32::consts::FRAC_PI_2,
+    };
+    let rect_img = rasterize(&base, &[rot_rect.clone()]);
+    // Along vertical rotated arms (120, 60) and (120, 140) must be painted red
+    assert_eq!(px(&rect_img, 120, 60), [255, 30, 30, 255]);
+    assert_eq!(px(&rect_img, 120, 140), [255, 30, 30, 255]);
+    // Far unrotated horizontal ends (75, 100) and (165, 100) must remain untouched
+    assert_eq!(px(&rect_img, 75, 100), px(&base, 75, 100));
+    assert_eq!(px(&rect_img, 165, 100), px(&base, 165, 100));
+
+    // Also test rotated outlined rect (45 deg): interior center untouched, rotated border painted
+    let rot_outline = AnnotationOp::Rect {
+        x: 40,
+        y: 40,
+        width: 60,
+        height: 60,
+        color: [0, 240, 200, 255],
+        stroke_width: 4,
+        filled: false,
+        rotation: std::f32::consts::FRAC_PI_4,
+    };
+    let outline_img = rasterize(&base, &[rot_outline.clone()]);
+    // Center (70, 70) untouched
+    assert_eq!(px(&outline_img, 70, 70), px(&base, 70, 70));
+    // Rotated top vertex is at (70, 70 - 30*sqrt(2)) ~= (70, 28) -> pixels near (70, 31) painted
+    let mut painted_top_tip = false;
+    for py in 27..36 {
+        if px(&outline_img, 70, py) != px(&base, 70, py) {
+            painted_top_tip = true;
+            break;
+        }
+    }
+    assert!(painted_top_tip, "45-deg rotated rect top vertex should be painted");
+    // Unrotated top-left corner (40, 40) is outside the 45-deg rotated square
+    assert_eq!(px(&outline_img, 40, 40), px(&base, 40, 40));
+
+    // 2. Horizontal brush stroke rotated 90 degrees around bbox center (60, 100) -> vertical stroke
+    let rot_brush = AnnotationOp::Brush {
+        points: vec![(30.0, 100.0), (90.0, 100.0)],
+        color: [255, 220, 0, 255],
+        stroke_width: 6,
+        rotation: std::f32::consts::FRAC_PI_2,
+    };
+    let brush_img = rasterize(&base, &[rot_brush.clone()]);
+    assert_eq!(px(&brush_img, 60, 75), [255, 220, 0, 255]);
+    assert_eq!(px(&brush_img, 60, 125), [255, 220, 0, 255]);
+    assert_eq!(px(&brush_img, 32, 100), px(&base, 32, 100));
+    assert_eq!(px(&brush_img, 88, 100), px(&base, 88, 100));
+
+    // 3. Text rotated 90 degrees around its bbox center
+    let rot_text = AnnotationOp::Text {
+        x: 110,
+        y: 80,
+        text: "SNIPLET".into(),
+        color: [30, 255, 90, 255],
+        font_size: 22,
+        rotation: std::f32::consts::FRAC_PI_2,
+    };
+    let unrot_text = AnnotationOp::Text {
+        x: 110,
+        y: 80,
+        text: "SNIPLET".into(),
+        color: [30, 255, 90, 255],
+        font_size: 22,
+        rotation: 0.0,
+    };
+    let rot_text_img = rasterize(&base, &[rot_text.clone()]);
+    let unrot_text_img = rasterize(&base, &[unrot_text]);
+    assert_ne!(rot_text_img.pixels, base.pixels, "rotated text must paint pixels");
+    assert_ne!(
+        rot_text_img.pixels, unrot_text_img.pixels,
+        "rotated text must differ from unrotated text"
+    );
+    // Vertical extent of 90-deg rotated text should reach above y=76 or below y=112
+    let mut vertical_changed = 0usize;
+    for py in 45..76 {
+        for px_x in 115..195 {
+            if px(&rot_text_img, px_x, py) != px(&base, px_x, py) {
+                vertical_changed += 1;
+            }
+        }
+    }
+    assert!(
+        vertical_changed > 5,
+        "90-deg rotated text should paint pixels outside its unrotated horizontal band"
+    );
+
+    // 4. Undo restores exact base bytes
+    stack.push(rot_rect);
+    stack.push(rot_brush);
+    stack.push(rot_text);
+    let combined = rasterize(&base, stack.ops());
+    assert_ne!(combined.pixels, base.pixels);
+    while stack.undo().is_some() {}
+    assert_eq!(rasterize(&base, stack.ops()).pixels, base.pixels);
+
+    // 5. Extreme / non-finite rotations & serde backward compatibility without rotation field
+    let legacy_json = r#"{"kind":"rect","x":10,"y":10,"width":20,"height":10,"color":[255,0,0,255],"stroke_width":2,"filled":false}"#;
+    let parsed: AnnotationOp = serde_json::from_str(legacy_json).expect("legacy JSON without rotation");
+    match parsed {
+        AnnotationOp::Rect { rotation, .. } => assert_eq!(rotation, 0.0),
+        other => panic!("unexpected op: {other:?}"),
+    }
+
+    let extreme_ops = vec![
+        AnnotationOp::Rect {
+            x: i32::MIN,
+            y: i32::MAX,
+            width: u32::MAX,
+            height: u32::MAX,
+            color: [255, 0, 0, 255],
+            stroke_width: u32::MAX,
+            filled: false,
+            rotation: f32::NAN,
+        },
+        AnnotationOp::Brush {
+            points: vec![(-1e20, 1e20), (1e20, -1e20)],
+            color: [0, 255, 0, 255],
+            stroke_width: u32::MAX,
+            rotation: 1.2345,
+        },
+        AnnotationOp::Text {
+            x: 10,
+            y: 10,
+            text: "EXTREME".into(),
+            color: [0, 0, 255, 255],
+            font_size: u32::MAX,
+            rotation: f32::INFINITY,
+        },
+    ];
+    let safe = rasterize(&base, &extreme_ops);
+    assert_eq!((safe.width, safe.height), (base.width, base.height));
 }

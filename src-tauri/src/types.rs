@@ -48,6 +48,14 @@ pub enum ImageFormat {
     Bmp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub rect: RectI32,
+    pub work_area: RectI32,
+    pub scale_factor: f64,
+    pub is_primary: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowInfo {
     pub hwnd: isize,
@@ -68,6 +76,8 @@ pub enum AnnotationOp {
         color: [u8; 4],
         stroke_width: u32,
         filled: bool,
+        #[serde(default)]
+        rotation: f32,
     },
     Arrow {
         x1: i32,
@@ -81,6 +91,8 @@ pub enum AnnotationOp {
         points: Vec<(f32, f32)>,
         color: [u8; 4],
         stroke_width: u32,
+        #[serde(default)]
+        rotation: f32,
     },
     Text {
         x: i32,
@@ -88,6 +100,8 @@ pub enum AnnotationOp {
         text: String,
         color: [u8; 4],
         font_size: u32,
+        #[serde(default)]
+        rotation: f32,
     },
     Mosaic {
         x: i32,
@@ -135,6 +149,12 @@ pub struct CaptureSessionPayload {
     pub initial_crop: Option<RectI32>,
     #[serde(default)]
     pub is_history: bool,
+    #[serde(default)]
+    pub monitors: Vec<MonitorInfo>,
+    #[serde(default)]
+    pub cursor_pos: Option<[i32; 2]>,
+    #[serde(default)]
+    pub cursor_monitor_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

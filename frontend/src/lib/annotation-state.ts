@@ -3,6 +3,7 @@ import type {
   ArrowOp,
   BackendAnnotationOp,
   ColorInput,
+  MonitorInfo,
   Point,
   Rect,
   RgbaColor,
@@ -17,6 +18,25 @@ export const TOOL_KINDS: readonly ToolKind[] = Object.freeze([
   'mosaic',
   'blur',
 ]);
+
+export interface OpBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  cx: number;
+  cy: number;
+  rotation: number;
+}
+
+export type RectResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
+
+export type TransformHandle =
+  | 'move'
+  | RectResizeHandle
+  | 'rotate'
+  | 'start'
+  | 'end';
 
 export interface CanvasLikeImageData {
   width: number;
@@ -45,10 +65,16 @@ export interface Canvas2DLike {
   fillRect(x: number, y: number, w: number, h: number): void;
   strokeRect(x: number, y: number, w: number, h: number): void;
   fillText(text: string, x: number, y: number): void;
+  translate?: (x: number, y: number) => void;
+  rotate?: (angle: number) => void;
+  setLineDash?: (segments: number[]) => void;
   getImageData?: (sx: number, sy: number, sw: number, sh: number) => CanvasLikeImageData;
   putImageData?: (imageData: CanvasLikeImageData, dx: number, dy: number) => void;
   drawImage?: (image: CanvasImageSource, dx: number, dy: number) => void;
 }
+
+const MIN_TRANSFORM_SIZE = 8;
+const ROTATION_EPS = 1e-6;
 
 export function hexToRgba(hex: ColorInput | undefined, alpha = 255): RgbaColor {
   if (Array.isArray(hex)) {
@@ -81,32 +107,820 @@ export function rgbaToCss(color?: RgbaColor): string {
   return `rgba(${r}, ${g}, ${b}, ${(a / 255).toFixed(4)})`;
 }
 
+function normalizeRotation(angle: number | undefined): number {
+  if (typeof angle !== 'number' || !Number.isFinite(angle)) return 0;
+  let a = angle % (Math.PI * 2);
+  if (a > Math.PI) a -= Math.PI * 2;
+  if (a <= -Math.PI) a += Math.PI * 2;
+  return Math.abs(a) < ROTATION_EPS ? 0 : a;
+}
+
+export function rotatePoint(pt: Point, cx: number, cy: number, angle: number): Point {
+  if (!angle || Math.abs(angle) < ROTATION_EPS) {
+    return { x: pt.x, y: pt.y };
+  }
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const dx = pt.x - cx;
+  const dy = pt.y - cy;
+  return {
+    x: cx + dx * cos - dy * sin,
+    y: cy + dx * sin + dy * cos,
+  };
+}
+
+function estimateTextDimensions(text: string, fontSize: number): { width: number; height: number } {
+  const fs = Math.max(8, fontSize || 18);
+  const lines = String(text ?? '').split(/\r?\n/);
+  let maxLineWidth = 0;
+  for (const line of lines) {
+    let w = 0;
+    for (let i = 0; i < line.length; i++) {
+      const code = line.charCodeAt(i);
+      w += code > 0x2e7f ? fs : fs * 0.6;
+    }
+    if (w > maxLineWidth) maxLineWidth = w;
+  }
+  const lineHeight = Math.ceil(fs * 1.25);
+  return {
+    width: Math.max(fs, Math.ceil(maxLineWidth)),
+    height: Math.max(lineHeight, lines.length * lineHeight),
+  };
+}
+
+export function getOpBounds(op: AnnotationOp): OpBounds {
+  switch (op.kind) {
+    case 'rect': {
+      const width = Math.max(0, op.width);
+      const height = Math.max(0, op.height);
+      return {
+        x: op.x,
+        y: op.y,
+        width,
+        height,
+        cx: op.x + width / 2,
+        cy: op.y + height / 2,
+        rotation: normalizeRotation(op.rotation),
+      };
+    }
+    case 'mosaic':
+    case 'blur': {
+      const width = Math.max(0, op.width);
+      const height = Math.max(0, op.height);
+      return {
+        x: op.x,
+        y: op.y,
+        width,
+        height,
+        cx: op.x + width / 2,
+        cy: op.y + height / 2,
+        rotation: 0,
+      };
+    }
+    case 'arrow': {
+      const minX = Math.min(op.x1, op.x2);
+      const minY = Math.min(op.y1, op.y2);
+      const width = Math.abs(op.x2 - op.x1);
+      const height = Math.abs(op.y2 - op.y1);
+      return {
+        x: minX,
+        y: minY,
+        width,
+        height,
+        cx: (op.x1 + op.x2) / 2,
+        cy: (op.y1 + op.y2) / 2,
+        rotation: 0,
+      };
+    }
+    case 'brush': {
+      const pts = op.points || [];
+      if (pts.length === 0) {
+        return { x: 0, y: 0, width: 0, height: 0, cx: 0, cy: 0, rotation: normalizeRotation(op.rotation) };
+      }
+      let minX = pts[0][0];
+      let minY = pts[0][1];
+      let maxX = pts[0][0];
+      let maxY = pts[0][1];
+      for (let i = 1; i < pts.length; i++) {
+        const [px, py] = pts[i];
+        if (px < minX) minX = px;
+        if (py < minY) minY = py;
+        if (px > maxX) maxX = px;
+        if (py > maxY) maxY = py;
+      }
+      const width = maxX - minX;
+      const height = maxY - minY;
+      return {
+        x: minX,
+        y: minY,
+        width,
+        height,
+        cx: minX + width / 2,
+        cy: minY + height / 2,
+        rotation: normalizeRotation(op.rotation),
+      };
+    }
+    case 'text': {
+      const { width, height } = estimateTextDimensions(op.text, op.font_size ?? 18);
+      return {
+        x: op.x,
+        y: op.y,
+        width,
+        height,
+        cx: op.x + width / 2,
+        cy: op.y + height / 2,
+        rotation: normalizeRotation(op.rotation),
+      };
+    }
+  }
+}
+
+function pointToSegmentDistance(pt: Point, ax: number, ay: number, bx: number, by: number): number {
+  const vx = bx - ax;
+  const vy = by - ay;
+  const wx = pt.x - ax;
+  const wy = pt.y - ay;
+  const lenSq = vx * vx + vy * vy;
+  if (lenSq <= 1e-9) {
+    return Math.hypot(pt.x - ax, pt.y - ay);
+  }
+  const t = Math.max(0, Math.min(1, (wx * vx + wy * vy) / lenSq));
+  const projX = ax + t * vx;
+  const projY = ay + t * vy;
+  return Math.hypot(pt.x - projX, pt.y - projY);
+}
+
+export function getRotateHandleDistance(handleRadius = 8): number {
+  return Math.max(24, Math.round(handleRadius * 3.2));
+}
+
+export function getOpHandlePositions(
+  op: AnnotationOp,
+  handleRadius = 8,
+): Partial<Record<TransformHandle, Point>> {
+  if (op.kind === 'arrow') {
+    return {
+      start: { x: op.x1, y: op.y1 },
+      end: { x: op.x2, y: op.y2 },
+    };
+  }
+  const b = getOpBounds(op);
+  const left = b.x;
+  const right = b.x + b.width;
+  const top = b.y;
+  const bottom = b.y + b.height;
+  const rotDist = getRotateHandleDistance(handleRadius);
+
+  const localHandles: Partial<Record<TransformHandle, Point>> = {
+    nw: { x: left, y: top },
+    n: { x: b.cx, y: top },
+    ne: { x: right, y: top },
+    e: { x: right, y: b.cy },
+    se: { x: right, y: bottom },
+    s: { x: b.cx, y: bottom },
+    sw: { x: left, y: bottom },
+    w: { x: left, y: b.cy },
+  };
+  if (op.kind === 'rect' || op.kind === 'text' || op.kind === 'brush') {
+    localHandles.rotate = { x: b.cx, y: top - rotDist };
+  }
+
+  const out: Partial<Record<TransformHandle, Point>> = {};
+  for (const [key, pos] of Object.entries(localHandles) as Array<[TransformHandle, Point]>) {
+    out[key] = rotatePoint(pos, b.cx, b.cy, b.rotation);
+  }
+  return out;
+}
+
+export function hitTestOp(op: AnnotationOp, pt: Point, tolerance = 8): boolean {
+  const tol = Math.max(2, tolerance);
+  switch (op.kind) {
+    case 'rect': {
+      const b = getOpBounds(op);
+      const local = rotatePoint(pt, b.cx, b.cy, -b.rotation);
+      const pad = tol + Math.max(1, op.stroke_width ?? 2) / 2;
+      return (
+        local.x >= b.x - pad &&
+        local.x <= b.x + b.width + pad &&
+        local.y >= b.y - pad &&
+        local.y <= b.y + b.height + pad
+      );
+    }
+    case 'mosaic':
+    case 'blur': {
+      const b = getOpBounds(op);
+      return (
+        pt.x >= b.x - tol &&
+        pt.x <= b.x + b.width + tol &&
+        pt.y >= b.y - tol &&
+        pt.y <= b.y + b.height + tol
+      );
+    }
+    case 'text': {
+      const b = getOpBounds(op);
+      const local = rotatePoint(pt, b.cx, b.cy, -b.rotation);
+      return (
+        local.x >= b.x - tol &&
+        local.x <= b.x + b.width + tol &&
+        local.y >= b.y - tol &&
+        local.y <= b.y + b.height + tol
+      );
+    }
+    case 'arrow': {
+      const threshold = Math.max(tol, (op.stroke_width ?? 3) / 2 + 4);
+      return pointToSegmentDistance(pt, op.x1, op.y1, op.x2, op.y2) <= threshold;
+    }
+    case 'brush': {
+      const pts = op.points || [];
+      if (pts.length === 0) return false;
+      const b = getOpBounds(op);
+      const local = rotatePoint(pt, b.cx, b.cy, -b.rotation);
+      const threshold = Math.max(tol, (op.stroke_width ?? 3) / 2 + 3);
+      if (pts.length === 1) {
+        return Math.hypot(local.x - pts[0][0], local.y - pts[0][1]) <= threshold;
+      }
+      for (let i = 1; i < pts.length; i++) {
+        if (
+          pointToSegmentDistance(
+            local,
+            pts[i - 1][0],
+            pts[i - 1][1],
+            pts[i][0],
+            pts[i][1],
+          ) <= threshold
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+}
+
+export function hitTestHandle(
+  op: AnnotationOp,
+  pt: Point,
+  handleRadius = 8,
+): TransformHandle | null {
+  const r = Math.max(4, handleRadius);
+  const hitDist = r + 2;
+  const handles = getOpHandlePositions(op, r);
+
+  if (op.kind === 'arrow') {
+    if (handles.start && Math.hypot(pt.x - handles.start.x, pt.y - handles.start.y) <= hitDist) {
+      return 'start';
+    }
+    if (handles.end && Math.hypot(pt.x - handles.end.x, pt.y - handles.end.y) <= hitDist) {
+      return 'end';
+    }
+    return hitTestOp(op, pt, r) ? 'move' : null;
+  }
+
+  const orderedHandles: TransformHandle[] = [
+    'rotate',
+    'nw',
+    'ne',
+    'se',
+    'sw',
+    'n',
+    'e',
+    's',
+    'w',
+  ];
+  for (const key of orderedHandles) {
+    const pos = handles[key];
+    if (pos && Math.hypot(pt.x - pos.x, pt.y - pos.y) <= hitDist) {
+      return key;
+    }
+  }
+
+  // Interior bounding-box hit counts as 'move' for selected ops
+  const b = getOpBounds(op);
+  const local = rotatePoint(pt, b.cx, b.cy, -b.rotation);
+  const pad = Math.max(4, r * 0.5);
+  if (
+    local.x >= b.x - pad &&
+    local.x <= b.x + b.width + pad &&
+    local.y >= b.y - pad &&
+    local.y <= b.y + b.height + pad
+  ) {
+    return 'move';
+  }
+  return null;
+}
+
+export function transformOp(
+  originalOp: AnnotationOp,
+  handle: TransformHandle,
+  startPt: Point,
+  currentPt: Point,
+): AnnotationOp {
+  const op = cloneOp(originalOp);
+  const dx = currentPt.x - startPt.x;
+  const dy = currentPt.y - startPt.y;
+
+  if (handle === 'move') {
+    switch (op.kind) {
+      case 'rect':
+      case 'mosaic':
+      case 'blur':
+        op.x = Math.round(op.x + dx);
+        op.y = Math.round(op.y + dy);
+        return op;
+      case 'arrow':
+        op.x1 = Math.round(op.x1 + dx);
+        op.y1 = Math.round(op.y1 + dy);
+        op.x2 = Math.round(op.x2 + dx);
+        op.y2 = Math.round(op.y2 + dy);
+        return op;
+      case 'brush':
+        op.points = op.points.map(([px, py]) => [px + dx, py + dy]);
+        return op;
+      case 'text':
+        op.x = Math.round(op.x + dx);
+        op.y = Math.round(op.y + dy);
+        return op;
+    }
+  }
+
+  if (op.kind === 'arrow') {
+    if (handle === 'start') {
+      op.x1 = Math.round(op.x1 + dx);
+      op.y1 = Math.round(op.y1 + dy);
+    } else if (handle === 'end') {
+      op.x2 = Math.round(op.x2 + dx);
+      op.y2 = Math.round(op.y2 + dy);
+    }
+    return op;
+  }
+
+  const b = getOpBounds(originalOp);
+
+  if (handle === 'rotate') {
+    if (op.kind === 'rect' || op.kind === 'text' || op.kind === 'brush') {
+      const startAngle = Math.atan2(startPt.y - b.cy, startPt.x - b.cx);
+      const currAngle = Math.atan2(currentPt.y - b.cy, currentPt.x - b.cx);
+      op.rotation = normalizeRotation(b.rotation + (currAngle - startAngle));
+    }
+    return op;
+  }
+
+  // 8-direction resize (rotation-aware so opposite edge stays anchored)
+  const theta = b.rotation;
+  const cosNeg = Math.cos(-theta);
+  const sinNeg = Math.sin(-theta);
+  const ldx = dx * cosNeg - dy * sinNeg;
+  const ldy = dx * sinNeg + dy * cosNeg;
+
+  let left = b.x;
+  let right = b.x + b.width;
+  let top = b.y;
+  let bottom = b.y + b.height;
+
+  if (handle.includes('w')) {
+    left = Math.min(right - MIN_TRANSFORM_SIZE, b.x + ldx);
+  }
+  if (handle.includes('e')) {
+    right = Math.max(left + MIN_TRANSFORM_SIZE, b.x + b.width + ldx);
+  }
+  if (handle.includes('n')) {
+    top = Math.min(bottom - MIN_TRANSFORM_SIZE, b.y + ldy);
+  }
+  if (handle.includes('s')) {
+    bottom = Math.max(top + MIN_TRANSFORM_SIZE, b.y + b.height + ldy);
+  }
+
+  const newW = Math.max(MIN_TRANSFORM_SIZE, right - left);
+  const newH = Math.max(MIN_TRANSFORM_SIZE, bottom - top);
+
+  const localShiftX = (left + right) / 2 - b.cx;
+  const localShiftY = (top + bottom) / 2 - b.cy;
+  const cosPos = Math.cos(theta);
+  const sinPos = Math.sin(theta);
+  const newCx = b.cx + (localShiftX * cosPos - localShiftY * sinPos);
+  const newCy = b.cy + (localShiftX * sinPos + localShiftY * cosPos);
+  const newX = newCx - newW / 2;
+  const newY = newCy - newH / 2;
+
+  switch (op.kind) {
+    case 'rect':
+    case 'mosaic':
+    case 'blur':
+      op.x = Math.round(newX);
+      op.y = Math.round(newY);
+      op.width = Math.round(newW);
+      op.height = Math.round(newH);
+      return op;
+    case 'brush': {
+      op.points = op.points.map(([px, py]) => {
+        const u = b.width > 1e-3 ? (px - b.x) / b.width : 0.5;
+        const v = b.height > 1e-3 ? (py - b.y) / b.height : 0.5;
+        return [newX + u * newW, newY + v * newH];
+      });
+      return op;
+    }
+    case 'text': {
+      const scaleX = b.width > 0 ? newW / b.width : 1;
+      const scaleY = b.height > 0 ? newH / b.height : 1;
+      let scale = scaleY;
+      if (handle === 'e' || handle === 'w') {
+        scale = scaleX;
+      } else if (handle === 'n' || handle === 's') {
+        scale = scaleY;
+      } else {
+        scale = (scaleX + scaleY) / 2;
+      }
+      const nextFontSize = Math.max(10, Math.min(240, Math.round((op.font_size ?? 18) * scale)));
+      op.font_size = nextFontSize;
+      op.x = Math.round(newX);
+      op.y = Math.round(newY);
+      return op;
+    }
+  }
+}
+
+export function getRectHandlePositions(rect: Rect): Record<RectResizeHandle, Point> {
+  const left = rect.x;
+  const right = rect.x + rect.width;
+  const top = rect.y;
+  const bottom = rect.y + rect.height;
+  const cx = left + rect.width / 2;
+  const cy = top + rect.height / 2;
+  return {
+    nw: { x: left, y: top },
+    n: { x: cx, y: top },
+    ne: { x: right, y: top },
+    e: { x: right, y: cy },
+    se: { x: right, y: bottom },
+    s: { x: cx, y: bottom },
+    sw: { x: left, y: bottom },
+    w: { x: left, y: cy },
+  };
+}
+
+export function hitTestRectHandle(
+  rect: Rect,
+  pt: Point,
+  handleRadius = 8,
+  borderTolerance = 6,
+): RectResizeHandle | 'move' | null {
+  const r = Math.max(4, handleRadius) + 2;
+  const handles = getRectHandlePositions(rect);
+  const order: RectResizeHandle[] = ['nw', 'ne', 'se', 'sw', 'n', 'e', 's', 'w'];
+  for (const h of order) {
+    const pos = handles[h];
+    if (Math.hypot(pt.x - pos.x, pt.y - pos.y) <= r) {
+      return h;
+    }
+  }
+  const tol = Math.max(4, borderTolerance);
+  const left = rect.x;
+  const right = rect.x + rect.width;
+  const top = rect.y;
+  const bottom = rect.y + rect.height;
+  const nearX = pt.x >= left - tol && pt.x <= right + tol;
+  const nearY = pt.y >= top - tol && pt.y <= bottom + tol;
+  if (nearX && nearY) {
+    const onHorizontalEdge =
+      Math.abs(pt.y - top) <= tol || Math.abs(pt.y - bottom) <= tol;
+    const onVerticalEdge =
+      Math.abs(pt.x - left) <= tol || Math.abs(pt.x - right) <= tol;
+    if (onHorizontalEdge || onVerticalEdge) {
+      return 'move';
+    }
+  }
+  return null;
+}
+
+export function resizeRectByHandle(
+  original: Rect,
+  handle: RectResizeHandle | 'move',
+  dx: number,
+  dy: number,
+  boundsWidth: number,
+  boundsHeight: number,
+  minSize = 6,
+): Rect {
+  const maxW = Math.max(minSize, Math.round(boundsWidth));
+  const maxH = Math.max(minSize, Math.round(boundsHeight));
+
+  if (handle === 'move') {
+    const w = Math.min(original.width, maxW);
+    const h = Math.min(original.height, maxH);
+    const x = Math.max(0, Math.min(maxW - w, Math.round(original.x + dx)));
+    const y = Math.max(0, Math.min(maxH - h, Math.round(original.y + dy)));
+    return { x, y, width: w, height: h };
+  }
+
+  let left = original.x;
+  let right = original.x + original.width;
+  let top = original.y;
+  let bottom = original.y + original.height;
+
+  if (handle.includes('w')) {
+    left = Math.max(0, Math.min(right - minSize, Math.round(original.x + dx)));
+  }
+  if (handle.includes('e')) {
+    right = Math.min(maxW, Math.max(left + minSize, Math.round(original.x + original.width + dx)));
+  }
+  if (handle.includes('n')) {
+    top = Math.max(0, Math.min(bottom - minSize, Math.round(original.y + dy)));
+  }
+  if (handle.includes('s')) {
+    bottom = Math.min(maxH, Math.max(top + minSize, Math.round(original.y + original.height + dy)));
+  }
+
+  return {
+    x: left,
+    y: top,
+    width: Math.max(minSize, right - left),
+    height: Math.max(minSize, bottom - top),
+  };
+}
+
+export interface ClientBounds {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+function clampNum(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function rectIntersectionArea(a: Rect, b: Rect): number {
+  const x0 = Math.max(a.x, b.x);
+  const y0 = Math.max(a.y, b.y);
+  const x1 = Math.min(a.x + a.width, b.x + b.width);
+  const y1 = Math.min(a.y + a.height, b.y + b.height);
+  if (x1 <= x0 || y1 <= y0) return 0;
+  return (x1 - x0) * (y1 - y0);
+}
+
+export function resolveMonitorClientBounds(
+  selectionCanvas: Rect,
+  virtualBounds: Rect,
+  canvasWidth: number,
+  canvasHeight: number,
+  canvasClientRect: ClientBounds,
+  monitors?: readonly MonitorInfo[],
+  cursorMonitorIndex?: number | null,
+  viewportWidth = canvasClientRect.width,
+  viewportHeight = canvasClientRect.height,
+): ClientBounds {
+  const fallback: ClientBounds = {
+    left: 0,
+    top: 0,
+    width: Math.max(1, viewportWidth),
+    height: Math.max(1, viewportHeight),
+  };
+  if (!monitors || monitors.length === 0) {
+    return fallback;
+  }
+
+  const selPhys: Rect = {
+    x: virtualBounds.x + selectionCanvas.x,
+    y: virtualBounds.y + selectionCanvas.y,
+    width: selectionCanvas.width,
+    height: selectionCanvas.height,
+  };
+  const cx = selPhys.x + selPhys.width / 2;
+  const cy = selPhys.y + selPhys.height / 2;
+
+  let chosen: MonitorInfo | undefined = monitors.find(
+    (m) =>
+      cx >= m.rect.x &&
+      cx <= m.rect.x + m.rect.width &&
+      cy >= m.rect.y &&
+      cy <= m.rect.y + m.rect.height,
+  );
+
+  if (!chosen) {
+    let bestArea = 0;
+    for (const m of monitors) {
+      const area = rectIntersectionArea(selPhys, m.rect);
+      if (area > bestArea) {
+        bestArea = area;
+        chosen = m;
+      }
+    }
+  }
+
+  if (!chosen && typeof cursorMonitorIndex === 'number' && monitors[cursorMonitorIndex]) {
+    chosen = monitors[cursorMonitorIndex];
+  }
+  if (!chosen) {
+    chosen = monitors.find((m) => m.is_primary) ?? monitors[0];
+  }
+  if (!chosen) return fallback;
+
+  const wa = chosen.work_area;
+  const lx0 = clampNum(wa.x - virtualBounds.x, 0, canvasWidth);
+  const ly0 = clampNum(wa.y - virtualBounds.y, 0, canvasHeight);
+  const lx1 = clampNum(wa.x + wa.width - virtualBounds.x, 0, canvasWidth);
+  const ly1 = clampNum(wa.y + wa.height - virtualBounds.y, 0, canvasHeight);
+
+  const sx = canvasClientRect.width / Math.max(1, canvasWidth);
+  const sy = canvasClientRect.height / Math.max(1, canvasHeight);
+
+  const left = clampNum(canvasClientRect.left + lx0 * sx, 0, viewportWidth);
+  const top = clampNum(canvasClientRect.top + ly0 * sy, 0, viewportHeight);
+  const right = clampNum(canvasClientRect.left + lx1 * sx, left, viewportWidth);
+  const bottom = clampNum(canvasClientRect.top + ly1 * sy, top, viewportHeight);
+
+  if (right - left < 60 || bottom - top < 60) {
+    return fallback;
+  }
+  return {
+    left,
+    top,
+    width: right - left,
+    height: bottom - top,
+  };
+}
+
+export function computeToolbarPosition(
+  selectionClient: ClientBounds,
+  toolbarSize: { width: number; height: number },
+  safeBounds: ClientBounds,
+  align: 'right' | 'center' = 'right',
+  margin = 8,
+): { left: number; top: number } {
+  const safeRight = safeBounds.left + safeBounds.width;
+  const safeBottom = safeBounds.top + safeBounds.height;
+
+  let left =
+    align === 'center'
+      ? selectionClient.left + (selectionClient.width - toolbarSize.width) / 2
+      : selectionClient.left + selectionClient.width - toolbarSize.width;
+
+  let top = selectionClient.top + selectionClient.height + 10;
+  if (top + toolbarSize.height > safeBottom - margin) {
+    top = selectionClient.top - toolbarSize.height - 10;
+  }
+  if (top < safeBounds.top + margin) {
+    top = safeBottom - toolbarSize.height - 16;
+    left = safeBounds.left + (safeBounds.width - toolbarSize.width) / 2;
+  }
+
+  const maxLeft = Math.max(safeBounds.left + margin, safeRight - toolbarSize.width - margin);
+  const maxTop = Math.max(safeBounds.top + margin, safeBottom - toolbarSize.height - margin);
+  return {
+    left: Math.round(clampNum(left, safeBounds.left + margin, maxLeft)),
+    top: Math.round(clampNum(top, safeBounds.top + margin, maxTop)),
+  };
+}
+
+export function getHandleCursor(handle: TransformHandle | null): string {
+  switch (handle) {
+    case 'nw':
+    case 'se':
+      return 'nwse-resize';
+    case 'ne':
+    case 'sw':
+      return 'nesw-resize';
+    case 'n':
+    case 's':
+      return 'ns-resize';
+    case 'e':
+    case 'w':
+      return 'ew-resize';
+    case 'rotate':
+      return 'grab';
+    case 'start':
+    case 'end':
+      return 'crosshair';
+    case 'move':
+      return 'move';
+    default:
+      return 'default';
+  }
+}
+
+export function drawOpSelectionOverlay(
+  ctx: CanvasRenderingContext2D,
+  op: AnnotationOp,
+  handleRadius = 6,
+): void {
+  const handles = getOpHandlePositions(op, handleRadius);
+  const r = Math.max(4, handleRadius);
+
+  ctx.save();
+  if (op.kind === 'arrow') {
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = Math.max(1.5, r * 0.25);
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(op.x1, op.y1);
+    ctx.lineTo(op.x2, op.y2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    for (const key of ['start', 'end'] as const) {
+      const pos = handles[key];
+      if (!pos) continue;
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, r, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.lineWidth = Math.max(1.5, r * 0.28);
+      ctx.strokeStyle = '#0066cc';
+      ctx.stroke();
+    }
+    ctx.restore();
+    return;
+  }
+
+  const b = getOpBounds(op);
+  ctx.save();
+  ctx.translate(b.cx, b.cy);
+  if (Math.abs(b.rotation) > ROTATION_EPS) {
+    ctx.rotate(b.rotation);
+  }
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = Math.max(1.5, r * 0.25);
+  ctx.setLineDash([5, 4]);
+  ctx.strokeRect(-b.width / 2, -b.height / 2, b.width, b.height);
+  ctx.setLineDash([]);
+
+  if (handles.rotate) {
+    const rotDist = getRotateHandleDistance(r);
+    ctx.beginPath();
+    ctx.moveTo(0, -b.height / 2);
+    ctx.lineTo(0, -b.height / 2 - rotDist);
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = Math.max(1.5, r * 0.25);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  const boxHandles: RectResizeHandle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
+  for (const key of boxHandles) {
+    const pos = handles[key];
+    if (!pos) continue;
+    const size = r * 1.7;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(pos.x - size / 2, pos.y - size / 2, size, size);
+    ctx.lineWidth = Math.max(1.5, r * 0.25);
+    ctx.strokeStyle = '#0066cc';
+    ctx.strokeRect(pos.x - size / 2, pos.y - size / 2, size, size);
+  }
+
+  if (handles.rotate) {
+    ctx.beginPath();
+    ctx.arc(handles.rotate.x, handles.rotate.y, r * 1.05, 0, Math.PI * 2);
+    ctx.fillStyle = '#3b82f6';
+    ctx.fill();
+    ctx.lineWidth = Math.max(1.5, r * 0.28);
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
 function cloneOp(op: AnnotationOp): AnnotationOp {
   if (!op || typeof op !== 'object') {
     throw new TypeError('AnnotationOp must be an object');
   }
   switch (op.kind) {
-    case 'rect':
-      return {
+    case 'rect': {
+      const cloned: AnnotationOp = {
         ...op,
         color: Array.isArray(op.color) ? ([...op.color] as RgbaColor) : op.color,
       };
+      if (op.rotation !== undefined) {
+        cloned.rotation = normalizeRotation(op.rotation);
+      }
+      return cloned;
+    }
     case 'arrow':
       return {
         ...op,
         color: Array.isArray(op.color) ? ([...op.color] as RgbaColor) : op.color,
       };
-    case 'brush':
-      return {
+    case 'brush': {
+      const cloned: AnnotationOp = {
         ...op,
         color: Array.isArray(op.color) ? ([...op.color] as RgbaColor) : op.color,
         points: op.points.map((pt) => [Number(pt[0]), Number(pt[1])] as [number, number]),
       };
-    case 'text':
-      return {
+      if (op.rotation !== undefined) {
+        cloned.rotation = normalizeRotation(op.rotation);
+      }
+      return cloned;
+    }
+    case 'text': {
+      const cloned: AnnotationOp = {
         ...op,
         color: Array.isArray(op.color) ? ([...op.color] as RgbaColor) : op.color,
       };
+      if (op.rotation !== undefined) {
+        cloned.rotation = normalizeRotation(op.rotation);
+      }
+      return cloned;
+    }
     case 'mosaic':
       return { ...op };
     case 'blur':
@@ -130,8 +944,9 @@ export function translateOpToCrop(
   const oy = Math.round(cropOrigin?.y ?? 0);
 
   switch (op.kind) {
-    case 'rect':
-      return {
+    case 'rect': {
+      const rot = normalizeRotation(op.rotation);
+      const out: Extract<BackendAnnotationOp, { kind: 'rect' }> = {
         kind: 'rect',
         x: Math.round(op.x) - ox,
         y: Math.round(op.y) - oy,
@@ -141,6 +956,11 @@ export function translateOpToCrop(
         stroke_width: Math.max(1, Math.round(op.stroke_width ?? 2)),
         filled: Boolean(op.filled),
       };
+      if (Math.abs(rot) > ROTATION_EPS) {
+        out.rotation = rot;
+      }
+      return out;
+    }
     case 'arrow':
       return {
         kind: 'arrow',
@@ -151,15 +971,22 @@ export function translateOpToCrop(
         color: hexToRgba(op.color),
         stroke_width: Math.max(1, Math.round(op.stroke_width ?? 3)),
       };
-    case 'brush':
-      return {
+    case 'brush': {
+      const rot = normalizeRotation(op.rotation);
+      const out: Extract<BackendAnnotationOp, { kind: 'brush' }> = {
         kind: 'brush',
         points: (op.points || []).map(([px, py]) => [Number(px) - ox, Number(py) - oy]),
         color: hexToRgba(op.color),
         stroke_width: Math.max(1, Math.round(op.stroke_width ?? 3)),
       };
-    case 'text':
-      return {
+      if (Math.abs(rot) > ROTATION_EPS) {
+        out.rotation = rot;
+      }
+      return out;
+    }
+    case 'text': {
+      const rot = normalizeRotation(op.rotation);
+      const out: Extract<BackendAnnotationOp, { kind: 'text' }> = {
         kind: 'text',
         x: Math.round(op.x) - ox,
         y: Math.round(op.y) - oy,
@@ -167,6 +994,11 @@ export function translateOpToCrop(
         color: hexToRgba(op.color),
         font_size: Math.max(8, Math.round(op.font_size ?? 18)),
       };
+      if (Math.abs(rot) > ROTATION_EPS) {
+        out.rotation = rot;
+      }
+      return out;
+    }
     case 'mosaic':
       return {
         kind: 'mosaic',
@@ -192,40 +1024,91 @@ export function translateOpToCrop(
   }
 }
 
+interface HistorySnapshot {
+  ops: AnnotationOp[];
+  affectedOp: AnnotationOp;
+}
+
 export class AnnotationState {
   private ops: AnnotationOp[] = [];
-  private redoStack: AnnotationOp[] = [];
+  private undoStack: HistorySnapshot[] = [];
+  private redoStack: HistorySnapshot[] = [];
 
   push(op: AnnotationOp): number {
     if (!op || !TOOL_KINDS.includes(op.kind)) {
       throw new Error(`Invalid annotation op kind: ${(op as { kind?: string })?.kind}`);
     }
-    this.ops.push(cloneOp(op));
+    const cloned = cloneOp(op);
+    this.undoStack.push({
+      ops: this.ops.map(cloneOp),
+      affectedOp: cloneOp(cloned),
+    });
+    this.ops.push(cloned);
     this.redoStack = [];
     return this.ops.length;
   }
 
+  replaceAt(index: number, op: AnnotationOp): boolean {
+    if (!op || !TOOL_KINDS.includes(op.kind)) {
+      throw new Error(`Invalid annotation op kind: ${(op as { kind?: string })?.kind}`);
+    }
+    if (!Number.isInteger(index) || index < 0 || index >= this.ops.length) {
+      return false;
+    }
+    const cloned = cloneOp(op);
+    this.undoStack.push({
+      ops: this.ops.map(cloneOp),
+      affectedOp: cloneOp(cloned),
+    });
+    this.ops[index] = cloned;
+    this.redoStack = [];
+    return true;
+  }
+
+  removeAt(index: number): AnnotationOp | null {
+    if (!Number.isInteger(index) || index < 0 || index >= this.ops.length) {
+      return null;
+    }
+    const removed = cloneOp(this.ops[index]);
+    this.undoStack.push({
+      ops: this.ops.map(cloneOp),
+      affectedOp: cloneOp(removed),
+    });
+    this.ops.splice(index, 1);
+    this.redoStack = [];
+    return removed;
+  }
+
   undo(): AnnotationOp | null {
-    const op = this.ops.pop();
-    if (!op) return null;
-    this.redoStack.push(op);
-    return cloneOp(op);
+    const prev = this.undoStack.pop();
+    if (!prev) return null;
+    this.redoStack.push({
+      ops: this.ops.map(cloneOp),
+      affectedOp: cloneOp(prev.affectedOp),
+    });
+    this.ops = prev.ops.map(cloneOp);
+    return cloneOp(prev.affectedOp);
   }
 
   redo(): AnnotationOp | null {
-    const op = this.redoStack.pop();
-    if (!op) return null;
-    this.ops.push(op);
-    return cloneOp(op);
+    const next = this.redoStack.pop();
+    if (!next) return null;
+    this.undoStack.push({
+      ops: this.ops.map(cloneOp),
+      affectedOp: cloneOp(next.affectedOp),
+    });
+    this.ops = next.ops.map(cloneOp);
+    return cloneOp(next.affectedOp);
   }
 
   clear(): void {
     this.ops = [];
+    this.undoStack = [];
     this.redoStack = [];
   }
 
   canUndo(): boolean {
-    return this.ops.length > 0;
+    return this.undoStack.length > 0;
   }
 
   canRedo(): boolean {
@@ -502,14 +1385,30 @@ export function renderAnnotations(
       case 'rect': {
         const sw = Math.max(1, op.stroke_width ?? 2);
         const css = rgbaToCss(hexToRgba(op.color));
+        const rot = normalizeRotation(op.rotation);
         ctx.save();
-        if (op.filled) {
-          ctx.fillStyle = css;
-          ctx.fillRect(op.x, op.y, op.width, op.height);
+        if (Math.abs(rot) > ROTATION_EPS && ctx.translate && ctx.rotate) {
+          const cx = op.x + op.width / 2;
+          const cy = op.y + op.height / 2;
+          ctx.translate(cx, cy);
+          ctx.rotate(rot);
+          if (op.filled) {
+            ctx.fillStyle = css;
+            ctx.fillRect(-op.width / 2, -op.height / 2, op.width, op.height);
+          } else {
+            ctx.strokeStyle = css;
+            ctx.lineWidth = sw;
+            ctx.strokeRect(-op.width / 2, -op.height / 2, op.width, op.height);
+          }
         } else {
-          ctx.strokeStyle = css;
-          ctx.lineWidth = sw;
-          ctx.strokeRect(op.x, op.y, op.width, op.height);
+          if (op.filled) {
+            ctx.fillStyle = css;
+            ctx.fillRect(op.x, op.y, op.width, op.height);
+          } else {
+            ctx.strokeStyle = css;
+            ctx.lineWidth = sw;
+            ctx.strokeRect(op.x, op.y, op.width, op.height);
+          }
         }
         ctx.restore();
         break;
@@ -523,23 +1422,42 @@ export function renderAnnotations(
         if (pts.length === 0) break;
         const sw = Math.max(1, op.stroke_width ?? 3);
         const css = rgbaToCss(hexToRgba(op.color));
+        const rot = normalizeRotation(op.rotation);
         ctx.save();
         ctx.strokeStyle = css;
         ctx.fillStyle = css;
         ctx.lineWidth = sw;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
-        if (pts.length === 1) {
-          ctx.beginPath();
-          ctx.arc(pts[0][0], pts[0][1], sw / 2, 0, Math.PI * 2);
-          ctx.fill();
-        } else {
-          ctx.beginPath();
-          ctx.moveTo(pts[0][0], pts[0][1]);
-          for (let i = 1; i < pts.length; i++) {
-            ctx.lineTo(pts[i][0], pts[i][1]);
+        if (Math.abs(rot) > ROTATION_EPS && ctx.translate && ctx.rotate) {
+          const b = getOpBounds(op);
+          ctx.translate(b.cx, b.cy);
+          ctx.rotate(rot);
+          if (pts.length === 1) {
+            ctx.beginPath();
+            ctx.arc(pts[0][0] - b.cx, pts[0][1] - b.cy, sw / 2, 0, Math.PI * 2);
+            ctx.fill();
+          } else {
+            ctx.beginPath();
+            ctx.moveTo(pts[0][0] - b.cx, pts[0][1] - b.cy);
+            for (let i = 1; i < pts.length; i++) {
+              ctx.lineTo(pts[i][0] - b.cx, pts[i][1] - b.cy);
+            }
+            ctx.stroke();
           }
-          ctx.stroke();
+        } else {
+          if (pts.length === 1) {
+            ctx.beginPath();
+            ctx.arc(pts[0][0], pts[0][1], sw / 2, 0, Math.PI * 2);
+            ctx.fill();
+          } else {
+            ctx.beginPath();
+            ctx.moveTo(pts[0][0], pts[0][1]);
+            for (let i = 1; i < pts.length; i++) {
+              ctx.lineTo(pts[i][0], pts[i][1]);
+            }
+            ctx.stroke();
+          }
         }
         ctx.restore();
         break;
@@ -547,11 +1465,19 @@ export function renderAnnotations(
       case 'text': {
         if (!op.text) break;
         const fs = Math.max(8, op.font_size ?? 18);
+        const rot = normalizeRotation(op.rotation);
         ctx.save();
         ctx.fillStyle = rgbaToCss(hexToRgba(op.color));
         ctx.font = `${fs}px "Segoe UI", "Microsoft YaHei UI", sans-serif`;
         ctx.textBaseline = 'top';
-        ctx.fillText(op.text, op.x, op.y);
+        if (Math.abs(rot) > ROTATION_EPS && ctx.translate && ctx.rotate) {
+          const b = getOpBounds(op);
+          ctx.translate(b.cx, b.cy);
+          ctx.rotate(rot);
+          ctx.fillText(op.text, op.x - b.cx, op.y - b.cy);
+        } else {
+          ctx.fillText(op.text, op.x, op.y);
+        }
         ctx.restore();
         break;
       }

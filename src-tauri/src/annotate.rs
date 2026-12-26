@@ -5,8 +5,9 @@ use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
     SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT, DT_NOPREFIX,
-    DT_TOP, FF_DONTCARE, FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_LEFT,
+    DT_NOPREFIX, DT_TOP, FF_DONTCARE, FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
+    TRANSPARENT,
 };
 
 use crate::types::{AnnotationOp, RgbaImageData};
@@ -146,6 +147,15 @@ fn dist_point_to_triangle(
     }
 }
 
+#[inline]
+fn sanitize_rotation(rotation: f32) -> f64 {
+    if rotation.is_finite() && rotation.abs() > 1e-4 {
+        rotation as f64
+    } else {
+        0.0
+    }
+}
+
 fn draw_rect(
     pixels: &mut [u8],
     img_w: u32,
@@ -157,39 +167,100 @@ fn draw_rect(
     color: [u8; 4],
     stroke_width: u32,
     filled: bool,
+    rotation: f32,
 ) {
     if width == 0 || height == 0 || color[3] == 0 {
         return;
     }
-    let x0 = (x as i64).clamp(0, img_w as i64) as i32;
-    let y0 = (y as i64).clamp(0, img_h as i64) as i32;
-    let x1 = (x as i64 + width as i64).clamp(0, img_w as i64) as i32;
-    let y1 = (y as i64 + height as i64).clamp(0, img_h as i64) as i32;
-    if x1 <= x0 || y1 <= y0 {
+
+    let theta = sanitize_rotation(rotation);
+    if theta == 0.0 {
+        let x0 = (x as i64).clamp(0, img_w as i64) as i32;
+        let y0 = (y as i64).clamp(0, img_h as i64) as i32;
+        let x1 = (x as i64 + width as i64).clamp(0, img_w as i64) as i32;
+        let y1 = (y as i64 + height as i64).clamp(0, img_h as i64) as i32;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+
+        if filled {
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    blend_pixel(pixels, img_w, img_h, px, py, color, 1.0);
+                }
+            }
+        } else {
+            let sw = stroke_width.max(1) as i64;
+            let rx0 = x as i64;
+            let ry0 = y as i64;
+            let rx1 = rx0 + width as i64;
+            let ry1 = ry0 + height as i64;
+
+            for py in y0..y1 {
+                let py64 = py as i64;
+                let on_y_edge = (py64 - ry0) < sw || (ry1 - 1 - py64) < sw;
+                for px in x0..x1 {
+                    let px64 = px as i64;
+                    if on_y_edge || (px64 - rx0) < sw || (rx1 - 1 - px64) < sw {
+                        blend_pixel(pixels, img_w, img_h, px, py, color, 1.0);
+                    }
+                }
+            }
+        }
         return;
     }
 
-    if filled {
-        for py in y0..y1 {
-            for px in x0..x1 {
-                blend_pixel(pixels, img_w, img_h, px, py, color, 1.0);
-            }
-        }
-    } else {
-        let sw = stroke_width.max(1) as i64;
-        let rx0 = x as i64;
-        let ry0 = y as i64;
-        let rx1 = rx0 + width as i64;
-        let ry1 = ry0 + height as i64;
+    let hw = (width as f64) * 0.5;
+    let hh = (height as f64) * 0.5;
+    let cx = (x as f64) + hw;
+    let cy = (y as f64) + hh;
+    if !cx.is_finite() || !cy.is_finite() {
+        return;
+    }
 
-        for py in y0..y1 {
-            let py64 = py as i64;
-            let on_y_edge = (py64 - ry0) < sw || (ry1 - 1 - py64) < sw;
-            for px in x0..x1 {
-                let px64 = px as i64;
-                if on_y_edge || (px64 - rx0) < sw || (rx1 - 1 - px64) < sw {
-                    blend_pixel(pixels, img_w, img_h, px, py, color, 1.0);
-                }
+    let cos_t = theta.cos();
+    let sin_t = theta.sin();
+    let bound_hw = hw * cos_t.abs() + hh * sin_t.abs() + 2.0;
+    let bound_hh = hw * sin_t.abs() + hh * cos_t.abs() + 2.0;
+
+    let x0 = (cx - bound_hw).floor().max(0.0).min(img_w as f64) as i32;
+    let y0 = (cy - bound_hh).floor().max(0.0).min(img_h as f64) as i32;
+    let x1 = (cx + bound_hw).ceil().min((img_w as f64) - 1.0).max(-1.0) as i32;
+    let y1 = (cy + bound_hh).ceil().min((img_h as f64) - 1.0).max(-1.0) as i32;
+    if x1 < x0 || y1 < y0 {
+        return;
+    }
+
+    let max_sw = img_w.max(img_h).max(1).saturating_mul(2);
+    let sw = stroke_width.clamp(1, max_sw) as f64;
+    let ihw = hw - sw;
+    let ihh = hh - sw;
+    let solid_fill = filled || ihw <= 0.0 || ihh <= 0.0;
+
+    for py in y0..=y1 {
+        let dy = (py as f64 + 0.5) - cy;
+        for px in x0..=x1 {
+            let dx = (px as f64 + 0.5) - cx;
+            // Inverse rotate screen point into rect-local space
+            let ux = dx * cos_t + dy * sin_t;
+            let uy = -dx * sin_t + dy * cos_t;
+
+            let qx = ux.abs() - hw;
+            let qy = uy.abs() - hh;
+            let sd_outer = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0);
+
+            let sd = if solid_fill {
+                sd_outer
+            } else {
+                let iqx = ux.abs() - ihw;
+                let iqy = uy.abs() - ihh;
+                let sd_inner = iqx.max(0.0).hypot(iqy.max(0.0)) + iqx.max(iqy).min(0.0);
+                sd_outer.max(-sd_inner)
+            };
+
+            let cov = (0.5 - sd).clamp(0.0, 1.0) as f32;
+            if cov > 0.0 {
+                blend_pixel(pixels, img_w, img_h, px, py, color, cov);
             }
         }
     }
@@ -310,10 +381,63 @@ fn draw_brush(
     points: &[(f32, f32)],
     color: [u8; 4],
     stroke_width: u32,
+    rotation: f32,
 ) {
     if points.is_empty() || color[3] == 0 {
         return;
     }
+
+    let theta = sanitize_rotation(rotation);
+    let rotated_storage: Vec<(f32, f32)>;
+    let pts: &[(f32, f32)] = if theta != 0.0 {
+        let mut rmin_x = f64::INFINITY;
+        let mut rmin_y = f64::INFINITY;
+        let mut rmax_x = f64::NEG_INFINITY;
+        let mut rmax_y = f64::NEG_INFINITY;
+        for &(px, py) in points {
+            let fx = px as f64;
+            let fy = py as f64;
+            if fx.is_finite() && fy.is_finite() {
+                rmin_x = rmin_x.min(fx);
+                rmin_y = rmin_y.min(fy);
+                rmax_x = rmax_x.max(fx);
+                rmax_y = rmax_y.max(fy);
+            }
+        }
+        if !rmin_x.is_finite() {
+            return;
+        }
+        let cx = (rmin_x + rmax_x) * 0.5;
+        let cy = (rmin_y + rmax_y) * 0.5;
+        let cos_t = theta.cos();
+        let sin_t = theta.sin();
+        rotated_storage = points
+            .iter()
+            .filter_map(|&(px, py)| {
+                let fx = px as f64;
+                let fy = py as f64;
+                if !fx.is_finite() || !fy.is_finite() {
+                    return None;
+                }
+                let dx = fx - cx;
+                let dy = fy - cy;
+                let rx = cx + dx * cos_t - dy * sin_t;
+                let ry = cy + dx * sin_t + dy * cos_t;
+                if rx.is_finite() && ry.is_finite() {
+                    Some((rx as f32, ry as f32))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if rotated_storage.is_empty() {
+            return;
+        }
+        &rotated_storage
+    } else {
+        points
+    };
+
     let max_sw = img_w.max(img_h).max(1).saturating_mul(2);
     let half_w = (stroke_width.clamp(1, max_sw) as f64) * 0.5;
     let margin = half_w + 2.0;
@@ -322,7 +446,7 @@ fn draw_brush(
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    for &(px, py) in points {
+    for &(px, py) in pts {
         let fx = px as f64;
         let fy = py as f64;
         if fx.is_finite() && fy.is_finite() {
@@ -348,9 +472,9 @@ fn draw_brush(
     let bh = (y1 - y0 + 1) as usize;
     let mut cov_buf = vec![0.0f32; bw * bh];
 
-    if points.len() == 1 {
-        let sx = points[0].0 as f64;
-        let sy = points[0].1 as f64;
+    if pts.len() == 1 {
+        let sx = pts[0].0 as f64;
+        let sy = pts[0].1 as f64;
         let seg_x0 = (sx - margin).floor().max(x0 as f64).min(x1 as f64 + 1.0) as i32;
         let seg_x1 = (sx + margin).ceil().min(x1 as f64).max(x0 as f64 - 1.0) as i32;
         let seg_y0 = (sy - margin).floor().max(y0 as f64).min(y1 as f64 + 1.0) as i32;
@@ -366,7 +490,7 @@ fn draw_brush(
             }
         }
     } else {
-        for seg in points.windows(2) {
+        for seg in pts.windows(2) {
             let ax = seg[0].0 as f64;
             let ay = seg[0].1 as f64;
             let bx = seg[1].0 as f64;
@@ -705,6 +829,203 @@ fn draw_text_fallback_5x7(
     }
 }
 
+fn render_text_mask_gdi(
+    text: &str,
+    font_size: u32,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(u32, u32, Vec<f32>)> {
+    let cap_w = max_w.clamp(32, 4096) as i32;
+    let cap_h = max_h.clamp(24, 4096) as i32;
+    let size = font_size.clamp(8, cap_w.max(cap_h) as u32) as i32;
+
+    unsafe {
+        let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() {
+            return None;
+        }
+        let _dc_guard = GdiDcGuard(Some(hdc));
+
+        let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+        let mut face_buf = [0u16; 32];
+        let copy_len = face.len().min(32);
+        face_buf[..copy_len].copy_from_slice(&face[..copy_len]);
+
+        let hfont: HFONT = CreateFontW(
+            -size,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            PCWSTR(face_buf.as_ptr()),
+        );
+        if hfont.is_invalid() {
+            return None;
+        }
+        let _font_guard = GdiObjGuard(Some(HGDIOBJ(hfont.0)));
+
+        let prev_font = SelectObject(hdc, HGDIOBJ(hfont.0));
+        let _font_restore = GdiRestoreObjGuard {
+            hdc,
+            prev: if prev_font.is_invalid() {
+                None
+            } else {
+                Some(prev_font)
+            },
+        };
+
+        let mut wide_text: Vec<u16> = text.encode_utf16().collect();
+        let mut calc_rect = RECT {
+            left: 0,
+            top: 0,
+            right: cap_w,
+            bottom: cap_h,
+        };
+        let measured_h = DrawTextW(
+            hdc,
+            &mut wide_text,
+            &mut calc_rect,
+            DT_LEFT | DT_TOP | DT_NOPREFIX | DT_CALCRECT,
+        );
+        if measured_h == 0 {
+            return None;
+        }
+
+        let buf_w = (calc_rect.right - calc_rect.left + 4).clamp(1, cap_w);
+        let buf_h = (calc_rect.bottom - calc_rect.top + 4).clamp(1, cap_h);
+
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: buf_w,
+            biHeight: -buf_h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        let hbm: HBITMAP =
+            match CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) {
+                Ok(bm) if !bm.is_invalid() && !bits_ptr.is_null() => bm,
+                _ => return None,
+            };
+        let _bm_guard = GdiObjGuard(Some(HGDIOBJ(hbm.0)));
+
+        let prev_bm = SelectObject(hdc, HGDIOBJ(hbm.0));
+        if prev_bm.is_invalid() {
+            return None;
+        }
+        let _bm_restore = GdiRestoreObjGuard {
+            hdc,
+            prev: Some(prev_bm),
+        };
+
+        let byte_len = (buf_w as usize) * (buf_h as usize) * 4;
+        std::ptr::write_bytes(bits_ptr as *mut u8, 0, byte_len);
+
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+
+        let mut draw_rect = RECT {
+            left: 0,
+            top: 0,
+            right: buf_w,
+            bottom: buf_h,
+        };
+        let drawn_h = DrawTextW(
+            hdc,
+            &mut wide_text,
+            &mut draw_rect,
+            DT_LEFT | DT_TOP | DT_NOPREFIX,
+        );
+        if drawn_h == 0 {
+            return None;
+        }
+
+        let dib_slice = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len);
+        let mut mask = vec![0.0f32; (buf_w as usize) * (buf_h as usize)];
+        let mut any_lit = false;
+        for i in 0..mask.len() {
+            let off = i * 4;
+            let max_rgb = dib_slice[off].max(dib_slice[off + 1]).max(dib_slice[off + 2]);
+            if max_rgb > 0 {
+                any_lit = true;
+                mask[i] = max_rgb as f32 / 255.0;
+            }
+        }
+
+        if !any_lit && !text.chars().all(|c| c.is_whitespace()) {
+            return None;
+        }
+        Some((buf_w as u32, buf_h as u32, mask))
+    }
+}
+
+fn render_text_mask_fallback_5x7(
+    text: &str,
+    font_size: u32,
+    max_w: u32,
+    max_h: u32,
+) -> (u32, u32, Vec<f32>) {
+    let cap_w = max_w.clamp(32, 4096);
+    let cap_h = max_h.clamp(24, 4096);
+    let clamped_font = font_size.clamp(8, cap_w.max(cap_h));
+    let scale = ((clamped_font.saturating_add(3)) / 7).max(1) as usize;
+    let max_chars = text.lines().map(|l| l.chars().count()).max().unwrap_or(1).max(1);
+    let line_count = text.lines().count().max(1);
+
+    let buf_w = (max_chars.saturating_mul(6).saturating_mul(scale)).clamp(1, cap_w as usize);
+    let buf_h = (line_count.saturating_mul(9).saturating_mul(scale)).clamp(1, cap_h as usize);
+    let mut mask = vec![0.0f32; buf_w * buf_h];
+
+    let mut cur_x = 0usize;
+    let mut cur_y = 0usize;
+    for ch in text.chars() {
+        if ch == '\n' {
+            cur_x = 0;
+            cur_y = cur_y.saturating_add(9usize.saturating_mul(scale));
+            continue;
+        }
+        let rows = glyph_5x7(ch);
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5usize {
+                if (bits & (1 << (4 - rx))) != 0 {
+                    for sy in 0..scale {
+                        let py = cur_y.saturating_add(ry.saturating_mul(scale)).saturating_add(sy);
+                        if py >= buf_h {
+                            continue;
+                        }
+                        for sx in 0..scale {
+                            let px = cur_x.saturating_add(rx.saturating_mul(scale)).saturating_add(sx);
+                            if px >= buf_w {
+                                continue;
+                            }
+                            mask[py * buf_w + px] = 1.0;
+                        }
+                    }
+                }
+            }
+        }
+        cur_x = cur_x.saturating_add(6usize.saturating_mul(scale));
+    }
+
+    (buf_w as u32, buf_h as u32, mask)
+}
+
 fn draw_text(
     pixels: &mut [u8],
     img_w: u32,
@@ -714,13 +1035,83 @@ fn draw_text(
     text: &str,
     color: [u8; 4],
     font_size: u32,
+    rotation: f32,
 ) {
-    if text.is_empty() || color[3] == 0 || x >= img_w as i32 || y >= img_h as i32 {
+    if text.is_empty() || color[3] == 0 {
         return;
     }
     let clamped_font = font_size.clamp(8, img_w.max(img_h).max(1024));
-    if !try_draw_text_gdi(pixels, img_w, img_h, x, y, text, color, clamped_font) {
-        draw_text_fallback_5x7(pixels, img_w, img_h, x, y, text, color, clamped_font);
+    let theta = sanitize_rotation(rotation);
+    if theta == 0.0 {
+        if x >= img_w as i32 || y >= img_h as i32 {
+            return;
+        }
+        if !try_draw_text_gdi(pixels, img_w, img_h, x, y, text, color, clamped_font) {
+            draw_text_fallback_5x7(pixels, img_w, img_h, x, y, text, color, clamped_font);
+        }
+        return;
+    }
+
+    let max_dim = img_w.max(img_h).max(256).min(4096);
+    let (tw, th, mask) = render_text_mask_gdi(text, clamped_font, max_dim, max_dim)
+        .unwrap_or_else(|| render_text_mask_fallback_5x7(text, clamped_font, max_dim, max_dim));
+    if tw == 0 || th == 0 {
+        return;
+    }
+
+    let hw = (tw as f64) * 0.5;
+    let hh = (th as f64) * 0.5;
+    let cx = (x as f64) + hw;
+    let cy = (y as f64) + hh;
+    if !cx.is_finite() || !cy.is_finite() {
+        return;
+    }
+
+    let cos_t = theta.cos();
+    let sin_t = theta.sin();
+    let bound_hw = hw * cos_t.abs() + hh * sin_t.abs() + 2.0;
+    let bound_hh = hw * sin_t.abs() + hh * cos_t.abs() + 2.0;
+
+    let x0 = (cx - bound_hw).floor().max(0.0).min(img_w as f64) as i32;
+    let y0 = (cy - bound_hh).floor().max(0.0).min(img_h as f64) as i32;
+    let x1 = (cx + bound_hw).ceil().min((img_w as f64) - 1.0).max(-1.0) as i32;
+    let y1 = (cy + bound_hh).ceil().min((img_h as f64) - 1.0).max(-1.0) as i32;
+    if x1 < x0 || y1 < y0 {
+        return;
+    }
+
+    let tw_i = tw as i32;
+    let th_i = th as i32;
+    let tw_u = tw as usize;
+    let sample = |ix: i32, iy: i32| -> f32 {
+        if ix < 0 || iy < 0 || ix >= tw_i || iy >= th_i {
+            0.0
+        } else {
+            mask[(iy as usize) * tw_u + (ix as usize)]
+        }
+    };
+
+    for py in y0..=y1 {
+        let dy = (py as f64 + 0.5) - cy;
+        for px in x0..=x1 {
+            let dx = (px as f64 + 0.5) - cx;
+            // Inverse rotate back into unrotated text mask space
+            let sx = hw + dx * cos_t + dy * sin_t - 0.5;
+            let sy = hh - dx * sin_t + dy * cos_t - 0.5;
+            if sx < -1.0 || sy < -1.0 || sx > (tw as f64) || sy > (th as f64) {
+                continue;
+            }
+            let ix = sx.floor() as i32;
+            let iy = sy.floor() as i32;
+            let fx = (sx - ix as f64) as f32;
+            let fy = (sy - iy as f64) as f32;
+            let top = sample(ix, iy) * (1.0 - fx) + sample(ix + 1, iy) * fx;
+            let bot = sample(ix, iy + 1) * (1.0 - fx) + sample(ix + 1, iy + 1) * fx;
+            let cov = top * (1.0 - fy) + bot * fy;
+            if cov > 1e-4 {
+                blend_pixel(pixels, img_w, img_h, px, py, color, cov);
+            }
+        }
     }
 }
 
@@ -954,6 +1345,7 @@ pub fn rasterize(base: &RgbaImageData, ops: &[AnnotationOp]) -> RgbaImageData {
                 color,
                 stroke_width,
                 filled,
+                rotation,
             } => draw_rect(
                 &mut out.pixels,
                 out.width,
@@ -965,6 +1357,7 @@ pub fn rasterize(base: &RgbaImageData, ops: &[AnnotationOp]) -> RgbaImageData {
                 *color,
                 *stroke_width,
                 *filled,
+                *rotation,
             ),
             AnnotationOp::Arrow {
                 x1,
@@ -988,6 +1381,7 @@ pub fn rasterize(base: &RgbaImageData, ops: &[AnnotationOp]) -> RgbaImageData {
                 points,
                 color,
                 stroke_width,
+                rotation,
             } => draw_brush(
                 &mut out.pixels,
                 out.width,
@@ -995,6 +1389,7 @@ pub fn rasterize(base: &RgbaImageData, ops: &[AnnotationOp]) -> RgbaImageData {
                 points,
                 *color,
                 *stroke_width,
+                *rotation,
             ),
             AnnotationOp::Text {
                 x,
@@ -1002,6 +1397,7 @@ pub fn rasterize(base: &RgbaImageData, ops: &[AnnotationOp]) -> RgbaImageData {
                 text,
                 color,
                 font_size,
+                rotation,
             } => draw_text(
                 &mut out.pixels,
                 out.width,
@@ -1011,6 +1407,7 @@ pub fn rasterize(base: &RgbaImageData, ops: &[AnnotationOp]) -> RgbaImageData {
                 text,
                 *color,
                 *font_size,
+                *rotation,
             ),
             AnnotationOp::Mosaic {
                 x,
@@ -1087,6 +1484,7 @@ mod tests {
             color: [255, 0, 0, 255],
             stroke_width: 2,
             filled: false,
+            rotation: 0.0,
         };
         stack.push(op1);
         assert!(stack.can_undo());
@@ -1129,6 +1527,7 @@ mod tests {
                 color: [255, 0, 0, 255],
                 stroke_width: 2,
                 filled: false,
+                rotation: 0.0,
             }],
         );
         assert_eq!(pixel_at(&r, 2, 2), [255, 0, 0, 255]);
@@ -1156,6 +1555,7 @@ mod tests {
                 points: vec![(10.0, 50.0), (25.0, 50.0)],
                 color: [0, 180, 0, 255],
                 stroke_width: 4,
+                rotation: 0.0,
             }],
         );
         assert_eq!(pixel_at(&b, 18, 50), [0, 180, 0, 255]);
@@ -1165,6 +1565,7 @@ mod tests {
                 points: vec![(10.0, 50.0)],
                 color: [0, 180, 0, 255],
                 stroke_width: 4,
+                rotation: 0.0,
             }],
         );
         assert_eq!(pixel_at(&b_dot, 10, 50), [0, 180, 0, 255]);
@@ -1178,6 +1579,7 @@ mod tests {
                 text: "HI".into(),
                 color: [10, 10, 10, 255],
                 font_size: 16,
+                rotation: 0.0,
             }],
         );
         assert_ne!(t.pixels, base.pixels);
@@ -1224,11 +1626,13 @@ mod tests {
                 color: [255, 0, 0, 255],
                 stroke_width: 2,
                 filled: false,
+                rotation: 0.0,
             },
             AnnotationOp::Brush {
                 points: vec![],
                 color: [255, 0, 0, 255],
                 stroke_width: 3,
+                rotation: 0.0,
             },
             AnnotationOp::Text {
                 x: 5,
@@ -1236,6 +1640,7 @@ mod tests {
                 text: String::new(),
                 color: [255, 0, 0, 255],
                 font_size: 14,
+                rotation: 0.0,
             },
             AnnotationOp::Mosaic {
                 x: 0,
@@ -1263,6 +1668,7 @@ mod tests {
             color: [1, 2, 3, 255],
             stroke_width: 1,
             filled: true,
+            rotation: 0.0,
         });
         assert!(stack.undo().is_some());
         assert!(stack.can_redo());
@@ -1272,6 +1678,7 @@ mod tests {
             text: "X".into(),
             color: [1, 2, 3, 255],
             font_size: 12,
+            rotation: 0.0,
         });
         assert!(!stack.can_redo());
     }

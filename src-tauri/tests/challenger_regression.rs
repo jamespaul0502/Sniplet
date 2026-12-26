@@ -38,11 +38,13 @@ fn regression_rasterize_extreme_brush_does_not_panic() {
                 points: vec![(-1e20, -1e20), (1e20, 1e20)],
                 color: [255, 0, 0, 255],
                 stroke_width: 4,
+                rotation: 0.0,
             },
             AnnotationOp::Brush {
                 points: vec![(10.0, 10.0), (20.0, 20.0)],
                 color: [255, 0, 0, 255],
                 stroke_width: u32::MAX,
+                rotation: 0.0,
             },
         ],
     );
@@ -61,6 +63,7 @@ fn regression_rasterize_extreme_text_font_size_does_not_panic() {
             text: "Hello".into(),
             color: [0, 0, 0, 255],
             font_size: i32::MAX as u32,
+            rotation: 0.0,
         }],
     );
     assert_eq!(out1.width, 64);
@@ -73,6 +76,7 @@ fn regression_rasterize_extreme_text_font_size_does_not_panic() {
             text: "Offscreen".into(),
             color: [0, 0, 0, 255],
             font_size: u32::MAX,
+            rotation: 0.0,
         }],
     );
     assert_eq!(out2.width, 64);

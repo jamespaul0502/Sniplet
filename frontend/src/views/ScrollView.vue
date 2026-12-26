@@ -1,5 +1,66 @@
+<script lang="ts">
+import type { TauriErrorLike } from '../types/sniplet';
+
+export function formatFriendlyScrollError(err: unknown): string {
+  const e = err as TauriErrorLike | undefined;
+  const code = (e?.code || '').toLowerCase();
+  const raw = (typeof err === 'string' ? err : e?.message || String(err || '')).trim();
+  const lower = raw.toLowerCase();
+
+  if (code === 'cancelled' || lower.includes('cancelled') || lower.includes('canceled')) {
+    return '已取消操作';
+  }
+
+  if (
+    lower.includes('failed to find confident overlap') ||
+    lower.includes('no overlap') ||
+    lower.includes('scroll stitch failed')
+  ) {
+    return '未找到有效的滚动重叠区域：请确认目标窗口支持垂直滚动，或重新框选去除侧边栏后的纯内容区域。';
+  }
+
+  if (code === 'not_found' || lower.includes('no active scroll') || lower.includes('no scroll result')) {
+    return '当前没有可导出的滚动截图，请先点击“开始”进行采集。';
+  }
+
+  if (lower.includes('already active') || lower.includes('already running')) {
+    return '滚动截图任务正在进行中，请先点击“停止”后再重新开始。';
+  }
+
+  if (
+    lower.includes('invalid region') ||
+    lower.includes('out of bounds') ||
+    lower.includes('region too small') ||
+    lower.includes('zero width') ||
+    lower.includes('zero height')
+  ) {
+    return '截图选区无效或超出屏幕范围，请点击“框选区域”重新选择。';
+  }
+
+  if (lower.includes('no frames') || lower.includes('empty frame')) {
+    return '未能捕获到有效画面，请确认目标窗口未被遮挡后重试。';
+  }
+
+  if (lower.includes('permission') || lower.includes('access is denied')) {
+    return '没有目标目录的写入权限，请检查保存路径设置。';
+  }
+
+  if (!raw) {
+    return '滚动截图发生未知错误，请重试。';
+  }
+
+  // Avoid duplicate prefixes if backend already returned a Chinese message
+  const cleaned = raw.replace(/^(错误|拼接失败|启动失败)\s*[:：]\s*/u, '');
+  if (/[\u4e00-\u9fa5]/.test(cleaned)) {
+    return cleaned;
+  }
+
+  return `滚动截图失败：${cleaned}`;
+}
+</script>
+
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   closeScrollHud,
   exportScrollResult,
@@ -10,7 +71,7 @@ import {
   startScrollCapture,
   stopScrollCapture,
 } from '../lib/tauri-bridge';
-import type { Rect, ScrollCaptureStatus, TauriErrorLike } from '../types/sniplet';
+import type { Rect, ScrollCaptureStatus } from '../types/sniplet';
 
 const regX = ref(100);
 const regY = ref(100);
@@ -18,6 +79,7 @@ const regW = ref(600);
 const regH = ref(500);
 
 const statusText = ref('就绪');
+const errorText = ref('');
 const active = ref(false);
 const hasResult = ref(false);
 const previewUrl = ref('');
@@ -29,10 +91,12 @@ let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let unlistenRegion: (() => void) | null = null;
 let finalizing = false;
 
-function formatError(err: unknown): string {
-  const e = err as TauriErrorLike | undefined;
-  return e?.message || String(err);
-}
+const statusBadgeClass = computed(() => {
+  if (errorText.value) return 'scroll-status-pill error';
+  if (active.value) return 'scroll-status-pill active';
+  if (hasResult.value) return 'scroll-status-pill ok';
+  return 'scroll-status-pill';
+});
 
 function showToast(msg: string) {
   toastMessage.value = msg;
@@ -40,7 +104,7 @@ function showToast(msg: string) {
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     toastVisible.value = false;
-  }, 2200);
+  }, 2400);
 }
 
 function readRegion(): Rect {
@@ -56,15 +120,20 @@ function applyStatus(status: ScrollCaptureStatus | null | undefined) {
   if (!status) return;
   active.value = Boolean(status.active);
   if (status.error) {
-    statusText.value = `错误: ${status.error}`;
+    errorText.value = formatFriendlyScrollError(status.error);
+    statusText.value = '采集异常';
   } else if (status.active) {
+    errorText.value = '';
     statusText.value = `采集中 · 已捕获 ${status.frames_captured} 帧`;
   } else if (status.finished && status.stitched_width && status.stitched_height) {
+    errorText.value = '';
     hasResult.value = true;
     statusText.value = `完成 · ${status.frames_captured} 帧 · ${status.stitched_width}×${status.stitched_height}`;
   } else if (status.finished) {
+    errorText.value = '';
     statusText.value = `完成 · ${status.frames_captured} 帧`;
   } else {
+    errorText.value = '';
     statusText.value = '就绪';
   }
 
@@ -103,7 +172,8 @@ async function finalizeScrollCapture(fromManualStop: boolean) {
       }
       if (!fromManualStop) return;
     }
-    statusText.value = `拼接失败: ${formatError(err)}`;
+    errorText.value = formatFriendlyScrollError(err);
+    statusText.value = '拼接失败';
     active.value = false;
   } finally {
     finalizing = false;
@@ -123,6 +193,9 @@ async function pollStatus() {
     }
   } catch (err) {
     console.error('Poll scroll status failed:', err);
+    errorText.value = formatFriendlyScrollError(err);
+    statusText.value = '状态同步失败';
+    active.value = false;
     stopPolling();
   }
 }
@@ -134,6 +207,9 @@ function startPolling() {
 
 async function onDragTitlePointerDown(e: PointerEvent) {
   if (e.button !== 0) return;
+  const target = e.target as Element | null;
+  if (target?.closest('button, input, label, .no-drag')) return;
+  e.preventDefault();
   const win = getCurrentWindowHandle();
   if (win?.startDragging) {
     try {
@@ -145,10 +221,13 @@ async function onDragTitlePointerDown(e: PointerEvent) {
 }
 
 async function handleReselect() {
+  errorText.value = '';
   try {
     await openScrollCaptureMode();
   } catch (err) {
-    showToast(`打开选区失败: ${formatError(err)}`);
+    const msg = formatFriendlyScrollError(err);
+    errorText.value = msg;
+    showToast(`打开选区失败: ${msg}`);
   }
 }
 
@@ -156,12 +235,16 @@ async function handleBegin() {
   hasResult.value = false;
   finalizing = false;
   previewUrl.value = '';
+  errorText.value = '';
   try {
     await startScrollCapture(readRegion());
     applyStatus({ active: true, frames_captured: 0, finished: false });
     startPolling();
   } catch (err) {
-    showToast(`启动失败: ${formatError(err)}`);
+    const msg = formatFriendlyScrollError(err);
+    errorText.value = msg;
+    statusText.value = '启动失败';
+    showToast(msg);
   }
 }
 
@@ -174,7 +257,7 @@ async function handleCopy() {
     await exportScrollResult('copy', null, null);
     showToast('长截图已复制到剪贴板');
   } catch (err) {
-    showToast(`复制失败: ${formatError(err)}`);
+    showToast(`复制失败: ${formatFriendlyScrollError(err)}`);
   }
 }
 
@@ -187,7 +270,7 @@ async function handleSave() {
   } catch (err) {
     const e = err as TauriErrorLike | undefined;
     if (e?.code !== 'cancelled') {
-      showToast(`保存失败: ${formatError(err)}`);
+      showToast(`保存失败: ${formatFriendlyScrollError(err)}`);
     }
   }
 }
@@ -197,7 +280,7 @@ async function handlePin() {
     await exportScrollResult('pin', null, null);
     showToast('已创建置顶贴图');
   } catch (err) {
-    showToast(`贴图失败: ${formatError(err)}`);
+    showToast(`贴图失败: ${formatFriendlyScrollError(err)}`);
   }
 }
 
@@ -228,6 +311,7 @@ onMounted(async () => {
       hasResult.value = false;
       finalizing = false;
       previewUrl.value = '';
+      errorText.value = '';
       statusText.value = '正在准备滚动截屏...';
       active.value = true;
       startPolling();
@@ -268,19 +352,23 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="scroll-hud">
-    <div class="scroll-hud-row">
-      <div id="scroll-drag-title" class="scroll-hud-title" @pointerdown="onDragTitlePointerDown">
+    <div
+      class="scroll-hud-row scroll-hud-header"
+      data-tauri-drag-region
+      @pointerdown="onDragTitlePointerDown"
+    >
+      <div id="scroll-drag-title" class="scroll-hud-title" data-tauri-drag-region>
         滚动长截图控制栏
       </div>
-      <div id="scroll-status-text" class="scroll-meta">{{ statusText }}</div>
+      <div id="scroll-status-text" :class="statusBadgeClass">{{ statusText }}</div>
     </div>
 
     <div id="scroll-region-row" class="scroll-region-inputs">
-      <span>区域:</span>
-      <label>X <input id="reg-x" v-model.number="regX" type="number" /></label>
-      <label>Y <input id="reg-y" v-model.number="regY" type="number" /></label>
-      <label>W <input id="reg-w" v-model.number="regW" type="number" /></label>
-      <label>H <input id="reg-h" v-model.number="regH" type="number" /></label>
+      <span class="scroll-region-label">区域</span>
+      <label class="scroll-num-field">X <input id="reg-x" v-model.number="regX" type="number" :disabled="active" /></label>
+      <label class="scroll-num-field">Y <input id="reg-y" v-model.number="regY" type="number" :disabled="active" /></label>
+      <label class="scroll-num-field">W <input id="reg-w" v-model.number="regW" type="number" :disabled="active" /></label>
+      <label class="scroll-num-field">H <input id="reg-h" v-model.number="regH" type="number" :disabled="active" /></label>
       <button
         id="btn-scroll-reselect"
         class="btn btn-sm"
@@ -292,12 +380,16 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
+    <div v-if="errorText" id="scroll-error-banner" class="scroll-error-banner" role="alert">
+      {{ errorText }}
+    </div>
+
     <div id="scroll-preview-box" class="scroll-preview-box" :class="{ hidden: !previewUrl }">
       <img id="scroll-preview-img" :src="previewUrl" alt="长截图预览" />
     </div>
 
-    <div class="scroll-hud-row">
-      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+    <div class="scroll-hud-row scroll-actions-row">
+      <div class="scroll-btn-group">
         <button
           id="btn-scroll-begin"
           class="btn btn-sm btn-primary"
@@ -317,7 +409,7 @@ onBeforeUnmount(() => {
           停止
         </button>
       </div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+      <div class="scroll-btn-group">
         <button
           id="btn-scroll-copy"
           class="btn btn-sm btn-success"

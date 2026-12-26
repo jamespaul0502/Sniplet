@@ -16,6 +16,8 @@ export interface Point {
 
 export type ToolKind = 'rect' | 'arrow' | 'brush' | 'text' | 'mosaic' | 'blur';
 
+export type EditorTool = 'select' | ToolKind;
+
 export interface RectOp {
   kind: 'rect';
   x: number;
@@ -25,6 +27,7 @@ export interface RectOp {
   color: ColorInput;
   stroke_width: number;
   filled: boolean;
+  rotation?: number;
 }
 
 export interface ArrowOp {
@@ -42,6 +45,7 @@ export interface BrushOp {
   points: Array<[number, number]>;
   color: ColorInput;
   stroke_width: number;
+  rotation?: number;
 }
 
 export interface TextOp {
@@ -51,6 +55,7 @@ export interface TextOp {
   text: string;
   color: ColorInput;
   font_size: number;
+  rotation?: number;
 }
 
 export interface MosaicOp {
@@ -87,6 +92,13 @@ export interface WindowInfo {
   rect: Rect;
 }
 
+export interface MonitorInfo {
+  rect: Rect;
+  work_area: Rect;
+  scale_factor: number;
+  is_primary: boolean;
+}
+
 export interface CaptureSessionPayload {
   session_id: string;
   width: number;
@@ -96,6 +108,9 @@ export interface CaptureSessionPayload {
   windows: WindowInfo[];
   initial_crop?: Rect | null;
   is_history?: boolean;
+  monitors?: MonitorInfo[];
+  cursor_pos?: [number, number] | null;
+  cursor_monitor_index?: number | null;
 }
 
 export interface PinWindowInfo {

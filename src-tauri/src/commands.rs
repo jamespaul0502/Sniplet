@@ -13,9 +13,13 @@ use tauri::{
 };
 use tauri_plugin_dialog::DialogExt;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::{
+    DwmFlush, DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, HWND_NOTOPMOST,
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+    WDA_EXCLUDEFROMCAPTURE,
 };
 
 use crate::annotate;
@@ -31,8 +35,8 @@ use crate::settings::{
 };
 use crate::types::{
     default_history_dir_path, AnnotationOp, AppSettings, CaptureSessionPayload, CaptureSourceKind,
-    HistoryEntryMeta, ImageFormat, LifecycleStatusDto, PinWindowInfo, RectI32, RgbaImageData,
-    ScrollCaptureStatus, SnipletError, UpdateSettingsResponse, WindowInfo,
+    HistoryEntryMeta, ImageFormat, LifecycleStatusDto, MonitorInfo, PinWindowInfo, RectI32,
+    RgbaImageData, ScrollCaptureStatus, SnipletError, UpdateSettingsResponse, WindowInfo,
 };
 
 #[derive(Debug, Clone)]
@@ -44,6 +48,9 @@ pub struct ActiveCaptureSession {
     pub windows: Vec<WindowInfo>,
     pub initial_crop: Option<RectI32>,
     pub is_history: bool,
+    pub monitors: Vec<MonitorInfo>,
+    pub cursor_pos: Option<[i32; 2]>,
+    pub cursor_monitor_index: Option<usize>,
     pub recorded: bool,
     pub cached_data_url: Option<String>,
 }
@@ -68,6 +75,7 @@ pub struct AppState {
     pub tray_history_item: Arc<Mutex<Option<MenuItem<Wry>>>>,
     pub capture_in_flight: Arc<Mutex<()>>,
     pub overlay_ready: Arc<AtomicBool>,
+    pub overlay_bounds: Arc<Mutex<Option<RectI32>>>,
     pub scroll_hud_ready: Arc<AtomicBool>,
 }
 
@@ -94,6 +102,7 @@ impl AppState {
             tray_history_item: Arc::new(Mutex::new(None)),
             capture_in_flight: Arc::new(Mutex::new(())),
             overlay_ready: Arc::new(AtomicBool::new(false)),
+            overlay_bounds: Arc::new(Mutex::new(None)),
             scroll_hud_ready: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -145,6 +154,43 @@ impl Drop for TopmostRestorer {
     }
 }
 
+pub(crate) fn set_dwm_transitions_disabled(window: &tauri::WebviewWindow, disabled: bool) {
+    if let Ok(hwnd) = window.hwnd() {
+        let val: i32 = if disabled { 1 } else { 0 };
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                HWND(hwnd.0 as *mut c_void),
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &val as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
+pub(crate) fn show_main_window_clean(window: &tauri::WebviewWindow) {
+    set_dwm_transitions_disabled(window, false);
+    let _ = window.unminimize();
+    let _ = window.show();
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe {
+            let _ = SetForegroundWindow(HWND(hwnd.0 as *mut c_void));
+        }
+    }
+    let _ = window.set_focus();
+}
+
+fn exclude_window_from_capture(window: &tauri::WebviewWindow) {
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe {
+            let _ = SetWindowDisplayAffinity(
+                HWND(hwnd.0 as *mut c_void),
+                WDA_EXCLUDEFROMCAPTURE,
+            );
+        }
+    }
+}
+
 fn build_session_payload_from_parts(
     session_id: String,
     virtual_bounds: RectI32,
@@ -154,6 +200,9 @@ fn build_session_payload_from_parts(
     windows: Vec<WindowInfo>,
     initial_crop: Option<RectI32>,
     is_history: bool,
+    monitors: Vec<MonitorInfo>,
+    cursor_pos: Option<[i32; 2]>,
+    cursor_monitor_index: Option<usize>,
 ) -> CaptureSessionPayload {
     CaptureSessionPayload {
         session_id,
@@ -164,6 +213,9 @@ fn build_session_payload_from_parts(
         windows,
         initial_crop,
         is_history,
+        monitors,
+        cursor_pos,
+        cursor_monitor_index,
     }
 }
 
@@ -181,6 +233,9 @@ fn encode_and_get_active_payload(
             windows: Vec<WindowInfo>,
             initial_crop: Option<RectI32>,
             is_history: bool,
+            monitors: Vec<MonitorInfo>,
+            cursor_pos: Option<[i32; 2]>,
+            cursor_monitor_index: Option<usize>,
         },
     }
 
@@ -206,6 +261,9 @@ fn encode_and_get_active_payload(
                         s.windows.clone(),
                         s.initial_crop,
                         s.is_history,
+                        s.monitors.clone(),
+                        s.cursor_pos,
+                        s.cursor_monitor_index,
                     ))
                 } else {
                     SessionExtract::NeedsEncode {
@@ -215,6 +273,9 @@ fn encode_and_get_active_payload(
                         windows: s.windows.clone(),
                         initial_crop: s.initial_crop,
                         is_history: s.is_history,
+                        monitors: s.monitors.clone(),
+                        cursor_pos: s.cursor_pos,
+                        cursor_monitor_index: s.cursor_monitor_index,
                     }
                 }
             }
@@ -231,6 +292,9 @@ fn encode_and_get_active_payload(
             windows,
             initial_crop,
             is_history,
+            monitors,
+            cursor_pos,
+            cursor_monitor_index,
         } => {
             let width = image.width;
             let height = image.height;
@@ -254,6 +318,9 @@ fn encode_and_get_active_payload(
                 windows,
                 initial_crop,
                 is_history,
+                monitors,
+                cursor_pos,
+                cursor_monitor_index,
             )))
         }
     }
@@ -262,6 +329,7 @@ fn encode_and_get_active_payload(
 fn hide_overlay_if_open(app: &AppHandle) -> bool {
     if let Some(overlay) = app.get_webview_window("overlay") {
         let was_visible = overlay.is_visible().unwrap_or(false);
+        set_dwm_transitions_disabled(&overlay, true);
         let _ = overlay.hide();
         return was_visible;
     }
@@ -270,7 +338,26 @@ fn hide_overlay_if_open(app: &AppHandle) -> bool {
 
 fn show_overlay_if_open(app: &AppHandle) {
     if let Some(overlay) = app.get_webview_window("overlay") {
+        set_dwm_transitions_disabled(&overlay, true);
+        if let Ok(hwnd) = overlay.hwnd() {
+            unsafe {
+                let _ = SetWindowPos(
+                    HWND(hwnd.0 as *mut c_void),
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+        }
         let _ = overlay.show();
+        if let Ok(hwnd) = overlay.hwnd() {
+            unsafe {
+                let _ = SetForegroundWindow(HWND(hwnd.0 as *mut c_void));
+            }
+        }
         let _ = overlay.set_focus();
     }
 }
@@ -287,46 +374,23 @@ pub fn open_overlay_window(
 
     let width = bounds.width.max(1);
     let height = bounds.height.max(1);
+    let clamped_bounds = RectI32 {
+        x: bounds.x,
+        y: bounds.y,
+        width,
+        height,
+    };
+    *app.state::<AppState>().overlay_bounds.lock() = Some(clamped_bounds);
 
     if let Some(window) = app.get_webview_window("overlay") {
-        let _ = window.unminimize();
+        set_dwm_transitions_disabled(&window, true);
+        if window.is_visible().unwrap_or(false) {
+            let _ = window.hide();
+        }
         let is_ready = app.state::<AppState>().overlay_ready.load(Ordering::SeqCst);
 
-        if is_ready {
-            window.set_position(Position::Physical(PhysicalPosition::new(bounds.x, bounds.y)))?;
-            window.set_size(Size::Physical(PhysicalSize::new(width, height)))?;
-            if let Ok(hwnd) = window.hwnd() {
-                unsafe {
-                    let _ = SetWindowPos(
-                        HWND(hwnd.0 as *mut c_void),
-                        Some(HWND_TOPMOST),
-                        bounds.x,
-                        bounds.y,
-                        width as i32,
-                        height as i32,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                }
-            }
-            window.show()?;
-            window.set_focus()?;
-            app.emit_to(
-                "overlay",
-                "sniplet://overlay-session-ready",
-                serde_json::json!({ "mode": mode_query }),
-            )?;
-            return Ok(());
-        }
-
-        let _ = window.hide();
         window.set_position(Position::Physical(PhysicalPosition::new(bounds.x, bounds.y)))?;
         window.set_size(Size::Physical(PhysicalSize::new(width, height)))?;
-        let target_js = format!(
-            "window.location.replace({});",
-            serde_json::to_string(&url_str)?
-        );
-        window.eval(&target_js)?;
-        std::thread::sleep(Duration::from_millis(35));
         if let Ok(hwnd) = window.hwnd() {
             unsafe {
                 let _ = SetWindowPos(
@@ -336,12 +400,25 @@ pub fn open_overlay_window(
                     bounds.y,
                     width as i32,
                     height as i32,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    SWP_NOACTIVATE,
                 );
             }
         }
-        window.show()?;
-        window.set_focus()?;
+
+        if is_ready {
+            app.emit_to(
+                "overlay",
+                "sniplet://overlay-session-ready",
+                serde_json::json!({ "mode": mode_query }),
+            )?;
+            return Ok(());
+        }
+
+        let target_js = format!(
+            "window.location.replace({});",
+            serde_json::to_string(&url_str)?
+        );
+        window.eval(&target_js)?;
         return Ok(());
     }
 
@@ -354,6 +431,7 @@ pub fn open_overlay_window(
         .resizable(false)
         .build()?;
 
+    set_dwm_transitions_disabled(&window, true);
     window.set_position(Position::Physical(PhysicalPosition::new(bounds.x, bounds.y)))?;
     window.set_size(Size::Physical(PhysicalSize::new(width, height)))?;
     if let Ok(hwnd) = window.hwnd() {
@@ -365,60 +443,65 @@ pub fn open_overlay_window(
                 bounds.y,
                 width as i32,
                 height as i32,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE,
             );
         }
     }
-    window.show()?;
-    window.set_focus()?;
     Ok(())
 }
 
-fn compute_scroll_hud_bounds(region: RectI32) -> RectI32 {
-    let mut screen = capture::virtual_screen_rect().unwrap_or(RectI32 {
-        x: 0,
-        y: 0,
-        width: 1920,
-        height: 1080,
-    });
-    if screen.width == 0 || screen.height == 0 {
-        screen = RectI32 {
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-        };
-    }
+fn compute_scroll_hud_bounds_for_work_area(
+    region: RectI32,
+    work: RectI32,
+    scale_factor: f64,
+) -> RectI32 {
+    let scale = scale_factor.clamp(0.75, 4.0);
+    let margin = (12.0 * scale).round().max(8.0) as i32;
+    let margin_double = (margin as u32).saturating_mul(2);
 
-    let hud_w: u32 = 560.min(screen.width.saturating_sub(16).max(320));
-    let hud_h: u32 = 240.min(screen.height.saturating_sub(16).max(160));
+    let desired_w = (580.0 * scale).round() as u32;
+    let desired_h = (260.0 * scale).round() as u32;
 
-    let screen_right = screen.x + screen.width as i32;
-    let screen_bottom = screen.y + screen.height as i32;
+    let max_w = work.width.saturating_sub(margin_double).max(work.width.min(320));
+    let max_h = work.height.saturating_sub(margin_double).max(work.height.min(180));
+
+    let hud_w = desired_w.min(max_w).max(1);
+    let hud_h = desired_h.min(max_h).max(1);
+
+    let work_left = work.x + margin;
+    let work_top = work.y + margin;
+    let work_right = work.x + work.width as i32 - margin;
+    let work_bottom = work.y + work.height as i32 - margin;
+
+    let max_x = (work_right - hud_w as i32).max(work_left);
+    let max_y = (work_bottom - hud_h as i32).max(work_top);
+    let gap = (10.0 * scale).round() as i32;
 
     let preferred_x = (region.x + (region.width as i32 - hud_w as i32) / 2)
-        .max(screen.x + 8)
-        .min((screen_right - hud_w as i32 - 8).max(screen.x));
+        .clamp(work_left, max_x);
 
-    let below_y = region.y + region.height as i32 + 10;
-    let above_y = region.y - hud_h as i32 - 10;
+    let below_y = region.y + region.height as i32 + gap;
+    let above_y = region.y - hud_h as i32 - gap;
 
-    let chosen_y = if below_y + hud_h as i32 <= screen_bottom - 8 {
-        below_y
-    } else if above_y >= screen.y + 8 {
-        above_y
+    let chosen_y = if below_y + hud_h as i32 <= work_bottom {
+        below_y.clamp(work_top, max_y)
+    } else if above_y >= work_top {
+        above_y.clamp(work_top, max_y)
     } else {
-        (screen_bottom - hud_h as i32 - 16).max(screen.y + 8)
+        max_y
     };
 
-    let chosen_x = if chosen_y >= region.y && chosen_y < region.y + region.height as i32 {
+    let chosen_x = if chosen_y < region.y + region.height as i32
+        && chosen_y + hud_h as i32 > region.y
+    {
         let center_x = region.x + (region.width as i32) / 2;
         if preferred_x <= center_x && preferred_x + hud_w as i32 >= center_x {
-            let right_try = center_x + 40;
-            if right_try + hud_w as i32 <= screen_right - 8 {
-                right_try
+            let offset = (40.0 * scale).round() as i32;
+            let right_try = center_x + offset;
+            if right_try + hud_w as i32 <= work_right {
+                right_try.clamp(work_left, max_x)
             } else {
-                (center_x - hud_w as i32 - 40).max(screen.x + 8)
+                (center_x - hud_w as i32 - offset).clamp(work_left, max_x)
             }
         } else {
             preferred_x
@@ -435,15 +518,90 @@ fn compute_scroll_hud_bounds(region: RectI32) -> RectI32 {
     }
 }
 
+fn compute_scroll_hud_bounds(region: RectI32) -> RectI32 {
+    let (work, scale) = match capture::monitor_for_rect(region) {
+        Some(mon) if mon.work_area.width > 0 && mon.work_area.height > 0 => {
+            (mon.work_area, mon.scale_factor)
+        }
+        Some(mon) if mon.rect.width > 0 && mon.rect.height > 0 => {
+            (mon.rect, mon.scale_factor)
+        }
+        _ => {
+            let fallback = capture::virtual_screen_rect().unwrap_or(RectI32 {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            });
+            let safe = if fallback.width == 0 || fallback.height == 0 {
+                RectI32 {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                }
+            } else {
+                fallback
+            };
+            (safe, 1.0)
+        }
+    };
+
+    compute_scroll_hud_bounds_for_work_area(region, work, scale)
+}
+
+fn show_scroll_hud_noactivate(window: &tauri::WebviewWindow, bounds: RectI32) {
+    set_dwm_transitions_disabled(window, true);
+    exclude_window_from_capture(window);
+    if let Ok(hwnd) = window.hwnd() {
+        let hwnd = HWND(hwnd.0 as *mut c_void);
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                bounds.x,
+                bounds.y,
+                bounds.width as i32,
+                bounds.height as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
 pub fn open_scroll_hud(app: &AppHandle, region: Option<RectI32>) -> Result<(), SnipletError> {
     let bounds = match region {
         Some(r) => compute_scroll_hud_bounds(r),
-        None => RectI32 {
-            x: 120,
-            y: 120,
-            width: 560,
-            height: 280,
-        },
+        None => {
+            let monitors = capture::enumerate_monitors();
+            let target_mon = capture::current_cursor_pos()
+                .and_then(|pt| capture::monitor_index_for_point(&monitors, pt))
+                .and_then(|idx| monitors.get(idx).copied())
+                .or_else(|| monitors.iter().find(|m| m.is_primary).copied())
+                .or_else(|| monitors.first().copied());
+            match target_mon {
+                Some(mon) => {
+                    let scale = mon.scale_factor.clamp(0.75, 4.0);
+                    let w = ((580.0 * scale).round() as u32)
+                        .min(mon.work_area.width.saturating_sub(24).max(320));
+                    let h = ((260.0 * scale).round() as u32)
+                        .min(mon.work_area.height.saturating_sub(24).max(180));
+                    RectI32 {
+                        x: mon.work_area.x + ((mon.work_area.width as i32 - w as i32) / 2).max(12),
+                        y: mon.work_area.y + 80,
+                        width: w,
+                        height: h,
+                    }
+                }
+                None => RectI32 {
+                    x: 120,
+                    y: 120,
+                    width: 580,
+                    height: 260,
+                },
+            }
+        }
     };
 
     let url_str = match region {
@@ -456,6 +614,7 @@ pub fn open_scroll_hud(app: &AppHandle, region: Option<RectI32>) -> Result<(), S
 
     if let Some(window) = app.get_webview_window("scroll") {
         let is_ready = app.state::<AppState>().scroll_hud_ready.load(Ordering::SeqCst);
+        exclude_window_from_capture(&window);
         window.set_position(Position::Physical(PhysicalPosition::new(bounds.x, bounds.y)))?;
         window.set_size(Size::Physical(PhysicalSize::new(
             bounds.width,
@@ -464,20 +623,7 @@ pub fn open_scroll_hud(app: &AppHandle, region: Option<RectI32>) -> Result<(), S
         window.set_ignore_cursor_events(false)?;
 
         if is_ready {
-            if let Ok(hwnd) = window.hwnd() {
-                unsafe {
-                    let _ = SetWindowPos(
-                        HWND(hwnd.0 as *mut c_void),
-                        Some(HWND_TOPMOST),
-                        bounds.x,
-                        bounds.y,
-                        bounds.width as i32,
-                        bounds.height as i32,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                }
-            }
-            window.show()?;
+            show_scroll_hud_noactivate(&window, bounds);
             if let Some(r) = region {
                 let _ = app.emit_to("scroll", "sniplet://scroll-hud-region", r);
             }
@@ -491,51 +637,27 @@ pub fn open_scroll_hud(app: &AppHandle, region: Option<RectI32>) -> Result<(), S
         );
         window.eval(&target_js)?;
         std::thread::sleep(Duration::from_millis(35));
-        if let Ok(hwnd) = window.hwnd() {
-            unsafe {
-                let _ = SetWindowPos(
-                    HWND(hwnd.0 as *mut c_void),
-                    Some(HWND_TOPMOST),
-                    bounds.x,
-                    bounds.y,
-                    bounds.width as i32,
-                    bounds.height as i32,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
-        }
-        window.show()?;
+        show_scroll_hud_noactivate(&window, bounds);
         return Ok(());
     }
 
     let window = WebviewWindowBuilder::new(app, "scroll", WebviewUrl::App(url_str.into()))
         .title("Sniplet Scroll Capture")
         .visible(false)
+        .focused(false)
         .decorations(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(true)
         .build()?;
 
+    exclude_window_from_capture(&window);
     window.set_position(Position::Physical(PhysicalPosition::new(bounds.x, bounds.y)))?;
     window.set_size(Size::Physical(PhysicalSize::new(
         bounds.width,
         bounds.height,
     )))?;
-    if let Ok(hwnd) = window.hwnd() {
-        unsafe {
-            let _ = SetWindowPos(
-                HWND(hwnd.0 as *mut c_void),
-                Some(HWND_TOPMOST),
-                bounds.x,
-                bounds.y,
-                bounds.width as i32,
-                bounds.height as i32,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
-    }
-    window.show()?;
+    show_scroll_hud_noactivate(&window, bounds);
     Ok(())
 }
 
@@ -548,23 +670,63 @@ fn create_capture_session_raw(
 
     let hide_main = state.settings.get().hide_main_on_capture;
     let mut hid_main = false;
+    let mut hidden_main_win: Option<tauri::WebviewWindow> = None;
     if hide_main {
         if let Some(main_win) = app.get_webview_window("main") {
             if main_win.is_visible().unwrap_or(false) {
+                set_dwm_transitions_disabled(&main_win, true);
                 let _ = main_win.hide();
                 hid_main = true;
+                hidden_main_win = Some(main_win);
             }
         }
     }
 
     let hid_overlay = hide_overlay_if_open(app);
     if hid_main {
-        std::thread::sleep(Duration::from_millis(100));
+        unsafe {
+            let _ = DwmFlush();
+            let _ = DwmFlush();
+        }
+        std::thread::sleep(Duration::from_millis(40));
     } else if hid_overlay {
-        std::thread::sleep(Duration::from_millis(60));
+        unsafe {
+            let _ = DwmFlush();
+            let _ = DwmFlush();
+        }
+        std::thread::sleep(Duration::from_millis(30));
     }
 
-    let (virtual_bounds, image) = capture::capture_fullscreen()?;
+    let monitors = capture::enumerate_monitors();
+    let cursor_pos = capture::current_cursor_pos();
+    let cursor_monitor_index = cursor_pos
+        .and_then(|pt| capture::monitor_index_for_point(&monitors, pt))
+        .or_else(|| monitors.iter().position(|m| m.is_primary))
+        .or_else(|| if !monitors.is_empty() { Some(0) } else { None });
+
+    let capture_result = match mode {
+        CaptureSourceKind::Fullscreen => {
+            let target_mon = cursor_monitor_index.and_then(|idx| monitors.get(idx).copied());
+            if let Some(mon) = target_mon {
+                match capture::capture_monitor(&mon) {
+                    Ok((bounds, img)) => Ok((bounds, img, vec![mon], Some(0))),
+                    Err(_) => capture::capture_fullscreen()
+                        .map(|(bounds, img)| (bounds, img, monitors.clone(), cursor_monitor_index)),
+                }
+            } else {
+                capture::capture_fullscreen()
+                    .map(|(bounds, img)| (bounds, img, monitors.clone(), cursor_monitor_index))
+            }
+        }
+        _ => capture::capture_fullscreen()
+            .map(|(bounds, img)| (bounds, img, monitors.clone(), cursor_monitor_index)),
+    };
+
+    if let Some(main_win) = hidden_main_win {
+        set_dwm_transitions_disabled(&main_win, false);
+    }
+
+    let (virtual_bounds, image, session_monitors, session_cursor_monitor_index) = capture_result?;
     let windows = match mode {
         CaptureSourceKind::Region | CaptureSourceKind::Window | CaptureSourceKind::Scroll => {
             capture::enumerate_windows(Some(std::process::id()))
@@ -591,6 +753,9 @@ fn create_capture_session_raw(
         windows,
         initial_crop,
         is_history: false,
+        monitors: session_monitors,
+        cursor_pos,
+        cursor_monitor_index: session_cursor_monitor_index,
         recorded: false,
         cached_data_url: None,
     };
@@ -618,6 +783,11 @@ pub fn trigger_capture_and_open_overlay(
     let Some(_in_flight_guard) = state.capture_in_flight.try_lock() else {
         return Ok(());
     };
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        if overlay.is_visible().unwrap_or(false) {
+            return Ok(());
+        }
+    }
     let (_session_id, virtual_bounds) = create_capture_session_raw(app, &state, mode)?;
     open_overlay_window(app, virtual_bounds, mode_query)
 }
@@ -1162,11 +1332,16 @@ pub async fn start_scroll_capture(
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         capture::ensure_per_monitor_v2_dpi();
-        let _ = hide_overlay_if_open(&app);
+        let hid_overlay = hide_overlay_if_open(&app);
+        if hid_overlay {
+            unsafe {
+                let _ = DwmFlush();
+            }
+        }
         *state.active_session.lock() = None;
         *state.last_stitched.lock() = None;
         open_scroll_hud(&app, Some(region))?;
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(60));
         let cfg = state.settings.get();
         let _ = state.scroll.start_with_options(
             region,
@@ -1522,6 +1697,13 @@ pub async fn open_history_for_annotation(
             height: img.height,
         };
 
+        let monitors = capture::enumerate_monitors();
+        let cursor_pos = capture::current_cursor_pos();
+        let cursor_monitor_index = cursor_pos
+            .and_then(|pt| capture::monitor_index_for_point(&monitors, pt))
+            .or_else(|| monitors.iter().position(|m| m.is_primary))
+            .or_else(|| if !monitors.is_empty() { Some(0) } else { None });
+
         let session_id = uuid::Uuid::new_v4().to_string();
         let session = ActiveCaptureSession {
             session_id: session_id.clone(),
@@ -1531,6 +1713,9 @@ pub async fn open_history_for_annotation(
             windows: Vec::new(),
             initial_crop: Some(full_rect),
             is_history: true,
+            monitors,
+            cursor_pos,
+            cursor_monitor_index,
             recorded: false,
             cached_data_url: None,
         };
@@ -1576,6 +1761,161 @@ pub async fn trigger_fullscreen_capture_cmd(app: AppHandle) -> Result<(), Sniple
         trigger_capture_and_open_overlay(&app, CaptureSourceKind::Fullscreen, Some("annotate"))
     })
     .await?
+}
+
+#[tauri::command]
+pub async fn export_history_annotated_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    ops: Vec<AnnotationOp>,
+    action: String,
+    path: Option<String>,
+    format: Option<ImageFormat>,
+) -> Result<Option<String>, SnipletError> {
+    let state_clone = state.inner().clone();
+    let cfg = state_clone.settings.get();
+
+    let (annotated, source) = tauri::async_runtime::spawn_blocking({
+        let st = state_clone.clone();
+        let hid = id.clone();
+        move || -> Result<(RgbaImageData, CaptureSourceKind), SnipletError> {
+            let base = st.history.get_image(&hid)?;
+            let src = st
+                .history
+                .list()
+                .into_iter()
+                .find(|entry| entry.id == hid)
+                .map(|entry| entry.source)
+                .unwrap_or(CaptureSourceKind::Region);
+            let rasterized = annotate::rasterize(&base, &ops);
+            Ok((rasterized, src))
+        }
+    })
+    .await??;
+
+    match action.as_str() {
+        "copy" => {
+            tauri::async_runtime::spawn_blocking(move || {
+                capture::copy_image_to_clipboard(&annotated)?;
+                state_clone.history.record(&annotated, source)?;
+                Ok(None)
+            })
+            .await?
+        }
+        "save" => {
+            let fmt = format.unwrap_or(cfg.default_export_format);
+            let target_path = match path {
+                Some(p) if !p.trim().is_empty() => PathBuf::from(p),
+                _ if cfg.quick_save_without_dialog => {
+                    unique_quick_save_path(Path::new(&cfg.default_save_dir), fmt)?
+                }
+                _ => {
+                    let stem = default_timestamp_stem();
+                    pick_save_path(
+                        &app,
+                        fmt,
+                        &stem,
+                        Some(Path::new(&cfg.default_save_dir)),
+                    )
+                    .await?
+                    .ok_or_else(|| SnipletError::Cancelled("save cancelled".into()))?
+                }
+            };
+            let saved_str = target_path.to_string_lossy().into_owned();
+            tauri::async_runtime::spawn_blocking(move || {
+                save_image_with_quality(&annotated, &target_path, fmt, cfg.jpeg_quality)?;
+                state_clone.history.record(&annotated, source)?;
+                Ok(Some(saved_str))
+            })
+            .await?
+        }
+        "pin" => {
+            tauri::async_runtime::spawn_blocking(move || {
+                let monitors = capture::enumerate_monitors();
+                let target_mon = capture::current_cursor_pos()
+                    .and_then(|pt| capture::monitor_index_for_point(&monitors, pt))
+                    .and_then(|idx| monitors.get(idx).copied())
+                    .or_else(|| monitors.iter().find(|m| m.is_primary).copied());
+                let (x, y) = match target_mon {
+                    Some(mon) => (mon.work_area.x + 120, mon.work_area.y + 100),
+                    None => (160, 120),
+                };
+                let bounds = RectI32 {
+                    x,
+                    y,
+                    width: annotated.width.max(40),
+                    height: annotated.height.max(40),
+                };
+                let info = pin::create_pin_window_with_opacity(
+                    &app,
+                    &state_clone.pins,
+                    annotated.clone(),
+                    bounds,
+                    cfg.pin_default_opacity,
+                )?;
+                state_clone.history.record(&annotated, source)?;
+                Ok(Some(info.pin_id))
+            })
+            .await?
+        }
+        other => Err(SnipletError::InvalidArgument(format!(
+            "unsupported history annotated export action '{other}'"
+        ))),
+    }
+}
+
+#[tauri::command]
+pub async fn show_overlay_ready_cmd(app: AppHandle) -> Result<(), SnipletError> {
+    let state = app.state::<AppState>();
+    let has_session = state.active_session.lock().is_some();
+    if !has_session {
+        return Ok(());
+    }
+    let bounds = *state.overlay_bounds.lock();
+    if let Some(window) = app.get_webview_window("overlay") {
+        set_dwm_transitions_disabled(&window, true);
+        let _ = window.unminimize();
+        if let Some(b) = bounds {
+            let w = b.width.max(1);
+            let h = b.height.max(1);
+            let _ = window.set_position(Position::Physical(PhysicalPosition::new(b.x, b.y)));
+            let _ = window.set_size(Size::Physical(PhysicalSize::new(w, h)));
+            if let Ok(hwnd) = window.hwnd() {
+                unsafe {
+                    let _ = SetWindowPos(
+                        HWND(hwnd.0 as *mut c_void),
+                        Some(HWND_TOPMOST),
+                        b.x,
+                        b.y,
+                        w as i32,
+                        h as i32,
+                        SWP_SHOWWINDOW,
+                    );
+                }
+            }
+        } else if let Ok(hwnd) = window.hwnd() {
+            unsafe {
+                let _ = SetWindowPos(
+                    HWND(hwnd.0 as *mut c_void),
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+        let _ = window.show();
+        if let Ok(hwnd) = window.hwnd() {
+            unsafe {
+                let _ = SetForegroundWindow(HWND(hwnd.0 as *mut c_void));
+            }
+        }
+        let _ = window.set_focus();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1685,5 +2025,56 @@ pub async fn pick_directory(
         }
         Ok(None) => Ok(None),
         Err(_) => Err(SnipletError::Cancelled("folder picker failed".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroll_hud_bounds_respects_secondary_monitor_dpi_and_work_area() {
+        let work = RectI32 {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let region = RectI32 {
+            x: -1500,
+            y: 80,
+            width: 800,
+            height: 400,
+        };
+        let hud = compute_scroll_hud_bounds_for_work_area(region, work, 1.5);
+        assert_eq!(hud.width, 870);
+        assert_eq!(hud.height, 390);
+        assert!(hud.x >= work.x + 18);
+        assert!(hud.y >= work.y + 18);
+        assert!(hud.x + hud.width as i32 <= work.x + work.width as i32 - 18);
+        assert!(hud.y + hud.height as i32 <= work.y + work.height as i32 - 18);
+    }
+
+    #[test]
+    fn scroll_hud_bounds_clamps_on_small_high_dpi_monitor() {
+        let work = RectI32 {
+            x: 2560,
+            y: 120,
+            width: 800,
+            height: 600,
+        };
+        let region = RectI32 {
+            x: 2600,
+            y: 140,
+            width: 720,
+            height: 540,
+        };
+        let hud = compute_scroll_hud_bounds_for_work_area(region, work, 1.5);
+        assert!(hud.width <= work.width - 36);
+        assert!(hud.height <= work.height - 36);
+        assert!(hud.x >= work.x + 18);
+        assert!(hud.y >= work.y + 18);
+        assert!(hud.x + hud.width as i32 <= work.x + work.width as i32 - 18);
+        assert!(hud.y + hud.height as i32 <= work.y + work.height as i32 - 18);
     }
 }

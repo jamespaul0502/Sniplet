@@ -16,6 +16,11 @@ import type {
 export interface TauriWindowHandle {
   startDragging?: () => Promise<void>;
   startResizeDragging?: (direction: string) => Promise<void>;
+  minimize?: () => Promise<void>;
+  toggleMaximize?: () => Promise<void>;
+  isMaximized?: () => Promise<boolean>;
+  hide?: () => Promise<void>;
+  close?: () => Promise<void>;
 }
 
 interface TauriGlobal {
@@ -114,6 +119,9 @@ export const openScrollCaptureMode = () =>
 
 export const hideOverlay = () =>
   invokeCommand<void>('hide_overlay_cmd');
+
+export const showOverlayReady = () =>
+  invokeCommand<void>('show_overlay_ready_cmd');
 
 // Annotate / Export
 export const exportAnnotatedImage = (
@@ -214,6 +222,21 @@ export const pinHistoryItem = (id: string) =>
 
 export const openHistoryForAnnotation = (id: string) =>
   invokeCommand<CaptureSessionPayload>('open_history_for_annotation', { id });
+
+export const exportHistoryAnnotated = (
+  id: string,
+  ops: BackendAnnotationOp[],
+  action: ScrollExportAction,
+  path: string | null = null,
+  format: ExportFormat | null = null,
+) =>
+  invokeCommand<string | null>('export_history_annotated_cmd', {
+    id,
+    ops,
+    action,
+    path,
+    format,
+  });
 
 export const deleteHistoryItem = (id: string) =>
   invokeCommand<void>('delete_history_item', { id });

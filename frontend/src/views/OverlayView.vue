@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   copyAnnotatedToClipboard,
   getActiveCaptureSession,
@@ -8,27 +8,41 @@ import {
   listenEvent,
   pinAnnotatedImage,
   saveImageDialogOrPath,
+  showOverlayReady,
   startCaptureSession,
   startScrollCapture,
 } from '../lib/tauri-bridge';
 import {
   AnnotationState,
+  computeToolbarPosition,
+  drawOpSelectionOverlay,
+  getHandleCursor,
+  getRectHandlePositions,
   hexToRgba,
+  hitTestHandle,
+  hitTestOp,
+  hitTestRectHandle,
   normalizeRect,
   renderAnnotations,
+  resizeRectByHandle,
+  resolveMonitorClientBounds,
+  transformOp,
+  type RectResizeHandle,
+  type TransformHandle,
 } from '../lib/annotation-state';
 import type {
   AnnotationOp,
   AppSettings,
   CaptureSessionPayload,
+  EditorTool,
   ExportFormat,
   Point,
   Rect,
   TauriErrorLike,
-  ToolKind,
 } from '../types/sniplet';
 
-const TOOLS: Array<{ kind: ToolKind; label: string }> = [
+const TOOLS: Array<{ kind: EditorTool; label: string }> = [
+  { kind: 'select', label: '选择' },
   { kind: 'rect', label: '矩形' },
   { kind: 'arrow', label: '箭头' },
   { kind: 'brush', label: '画笔' },
@@ -58,13 +72,14 @@ const annotationState = new AnnotationState();
 const isHistoryAnnotate = ref(false);
 const isScrollMode = ref(false);
 const phase = ref<OverlayPhase>('select');
-const hintText = ref('拖拽框选区域或悬停窗口自动识别 · Esc 取消');
-const activeTool = ref<ToolKind>('rect');
+const activeTool = ref<EditorTool>('rect');
 const activeColorHex = ref('#ef4444');
 const strokeWidth = ref(4);
 const exportFormat = ref<ExportFormat>('png');
 const canUndo = ref(false);
 const canRedo = ref(false);
+const selectedOpIndex = ref(-1);
+const canvasCursor = ref('crosshair');
 
 const selectionInfoVisible = ref(false);
 const selectionInfoText = ref('');
@@ -78,6 +93,9 @@ const textInputVisible = ref(false);
 const textInputValue = ref('');
 const textInputStyle = ref<Record<string, string>>({});
 
+const hasSelectedOp = computed(() => selectedOpIndex.value >= 0);
+
+let initGeneration = 0;
 let payload: CaptureSessionPayload | null = null;
 let baseImage: HTMLImageElement | null = null;
 let selection: Rect | null = null;
@@ -87,6 +105,17 @@ let isSelectingDrag = false;
 let isDrawingOp = false;
 let draftOp: AnnotationOp | null = null;
 let pendingTextPos: Point | null = null;
+
+// Selection box 8-handle resize / move state
+let selectionTransformHandle: RectResizeHandle | 'move' | null = null;
+let selectionTransformOrigin: Rect | null = null;
+
+// Annotation op move / resize / rotate state
+let isTransformingOp = false;
+let opTransformHandle: TransformHandle | null = null;
+let opTransformOriginal: AnnotationOp | null = null;
+let opTransformPreview: AnnotationOp | null = null;
+
 let busy = false;
 let rafRenderId = 0;
 let unlistenSessionReady: (() => void) | null = null;
@@ -94,6 +123,18 @@ let unlistenSettingsUpdated: (() => void) | null = null;
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
+}
+
+function getCanvasToCssScale(): number {
+  const canvas = canvasRef.value;
+  if (!canvas) return 1;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0) return 1;
+  return canvas.width / rect.width;
+}
+
+function getHandleRadius(): number {
+  return Math.max(6, Math.round(7 * getCanvasToCssScale()));
 }
 
 function clientToCanvasPoint(clientX: number, clientY: number): Point {
@@ -165,6 +206,38 @@ function findWindowAtCanvasPoint(pt: Point): Rect | null {
 function syncUndoRedo() {
   canUndo.value = annotationState.canUndo();
   canRedo.value = annotationState.canRedo();
+  if (selectedOpIndex.value >= annotationState.count()) {
+    selectedOpIndex.value = -1;
+  }
+}
+
+function getSafeMonitorClientBounds() {
+  const canvas = canvasRef.value;
+  if (!canvas || !payload || !selection) {
+    return {
+      left: 0,
+      top: 0,
+      width: Math.max(1, window.innerWidth),
+      height: Math.max(1, window.innerHeight),
+    };
+  }
+  const cRect = canvas.getBoundingClientRect();
+  return resolveMonitorClientBounds(
+    selection,
+    payload.virtual_bounds,
+    canvas.width,
+    canvas.height,
+    {
+      left: cRect.left,
+      top: cRect.top,
+      width: cRect.width,
+      height: cRect.height,
+    },
+    payload.monitors,
+    payload.cursor_monitor_index,
+    window.innerWidth,
+    window.innerHeight,
+  );
 }
 
 function positionFloatingElements() {
@@ -176,12 +249,17 @@ function positionFloatingElements() {
   }
 
   const clientSel = canvasRectToClientRect(selection);
+  const safeBounds = getSafeMonitorClientBounds();
+  const safeRight = safeBounds.left + safeBounds.width;
+  const safeBottom = safeBounds.top + safeBounds.height;
+
   selectionInfoText.value = `${selection.width} × ${selection.height}`;
   selectionInfoVisible.value = true;
-  const tagTop = clientSel.top >= 28 ? clientSel.top - 26 : clientSel.top + 6;
+  const tagTop =
+    clientSel.top - 26 >= safeBounds.top + 6 ? clientSel.top - 26 : clientSel.top + 6;
   selectionInfoStyle.value = {
-    left: `${clamp(clientSel.left, 6, window.innerWidth - 110)}px`,
-    top: `${clamp(tagTop, 6, window.innerHeight - 30)}px`,
+    left: `${Math.round(clamp(clientSel.left, safeBounds.left + 6, Math.max(safeBounds.left + 6, safeRight - 110)))}px`,
+    top: `${Math.round(clamp(tagTop, safeBounds.top + 6, Math.max(safeBounds.top + 6, safeBottom - 30)))}px`,
   };
 
   if (phase.value === 'annotate') {
@@ -190,18 +268,16 @@ function positionFloatingElements() {
     nextTick(() => {
       const tbRect = toolbarRef.value?.getBoundingClientRect();
       if (!tbRect) return;
-      const prefLeft = clientSel.left + clientSel.width - tbRect.width;
-      const left = clamp(prefLeft, 8, Math.max(8, window.innerWidth - tbRect.width - 8));
-      let top = clientSel.top + clientSel.height + 10;
-      if (top + tbRect.height > window.innerHeight - 8) {
-        top = clientSel.top - tbRect.height - 10;
-      }
-      if (top < 8) {
-        top = window.innerHeight - tbRect.height - 10;
-      }
+      const pos = computeToolbarPosition(
+        clientSel,
+        { width: tbRect.width, height: tbRect.height },
+        safeBounds,
+        'right',
+        8,
+      );
       toolbarStyle.value = {
-        left: `${left}px`,
-        top: `${clamp(top, 8, Math.max(8, window.innerHeight - tbRect.height - 8))}px`,
+        left: `${pos.left}px`,
+        top: `${pos.top}px`,
       };
     });
   } else if (phase.value === 'scroll_ready') {
@@ -210,24 +286,56 @@ function positionFloatingElements() {
     nextTick(() => {
       const sbRect = scrollBarRef.value?.getBoundingClientRect();
       if (!sbRect) return;
-      const left = clamp(
-        clientSel.left + (clientSel.width - sbRect.width) / 2,
+      const pos = computeToolbarPosition(
+        clientSel,
+        { width: sbRect.width, height: sbRect.height },
+        safeBounds,
+        'center',
         8,
-        Math.max(8, window.innerWidth - sbRect.width - 8),
       );
-      let top = clientSel.top + clientSel.height + 10;
-      if (top + sbRect.height > window.innerHeight - 8) {
-        top = clientSel.top - sbRect.height - 10;
-      }
       scrollBarStyle.value = {
-        left: `${left}px`,
-        top: `${clamp(top, 8, Math.max(8, window.innerHeight - sbRect.height - 8))}px`,
+        left: `${pos.left}px`,
+        top: `${pos.top}px`,
       };
     });
   } else {
     toolbarVisible.value = false;
     scrollBarVisible.value = false;
   }
+}
+
+function getEffectiveOps(): AnnotationOp[] {
+  const ops = annotationState.getOps();
+  if (
+    isTransformingOp &&
+    opTransformPreview &&
+    selectedOpIndex.value >= 0 &&
+    selectedOpIndex.value < ops.length
+  ) {
+    ops[selectedOpIndex.value] = opTransformPreview;
+  }
+  if (draftOp) {
+    ops.push(draftOp);
+  }
+  return ops;
+}
+
+function drawSelectionResizeHandles(ctx: CanvasRenderingContext2D, rect: Rect) {
+  const handles = getRectHandlePositions(rect);
+  const scale = getCanvasToCssScale();
+  const size = Math.max(8, Math.round(9 * scale));
+  const half = size / 2;
+  const lineW = Math.max(1.5, Math.round(1.5 * scale));
+
+  ctx.save();
+  for (const pos of Object.values(handles)) {
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(pos.x - half, pos.y - half, size, size);
+    ctx.strokeStyle = '#0066cc';
+    ctx.lineWidth = lineW;
+    ctx.strokeRect(pos.x - half, pos.y - half, size, size);
+  }
+  ctx.restore();
 }
 
 function renderScene() {
@@ -254,33 +362,48 @@ function renderScene() {
     ctx.restore();
   }
 
-  if (selection && selection.width > 0 && selection.height > 0) {
-    const ops = annotationState.getOps();
-    if (draftOp) {
-      ops.push(draftOp);
-    }
-    if (ops.length > 0) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(selection.x, selection.y, selection.width, selection.height);
-      ctx.clip();
-      renderAnnotations(ctx, null, ops, { clear: false });
-      ctx.restore();
-    }
+  const ops = getEffectiveOps();
+  if (selection && selection.width > 0 && selection.height > 0 && ops.length > 0) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(selection.x, selection.y, selection.width, selection.height);
+    ctx.clip();
+    renderAnnotations(ctx, null, ops, { clear: false });
+    ctx.restore();
   }
 
   if (activeRect && activeRect.width > 0 && activeRect.height > 0 && !isHistoryAnnotate.value) {
     ctx.save();
     ctx.strokeStyle = selection ? '#3b82f6' : '#38bdf8';
-    ctx.lineWidth = Math.max(2, Math.round(canvas.width / 800));
+    ctx.lineWidth = Math.max(2, Math.round(2 * getCanvasToCssScale()));
     if (!selection) {
       ctx.setLineDash([8, 4]);
     }
     ctx.strokeRect(activeRect.x, activeRect.y, activeRect.width, activeRect.height);
     ctx.restore();
+
+    if (
+      selection &&
+      (phase.value === 'annotate' || phase.value === 'scroll_ready') &&
+      !isSelectingDrag
+    ) {
+      drawSelectionResizeHandles(ctx, selection);
+    }
   }
 
-  if (!isDrawingOp) {
+  // Draw active annotation selection handles on top (not clipped so rotation knob above edge stays visible)
+  if (
+    phase.value === 'annotate' &&
+    selectedOpIndex.value >= 0 &&
+    selectedOpIndex.value < ops.length
+  ) {
+    const selected = ops[selectedOpIndex.value];
+    if (selected) {
+      drawOpSelectionOverlay(ctx, selected, getHandleRadius());
+    }
+  }
+
+  if (!isDrawingOp && !isTransformingOp) {
     positionFloatingElements();
   }
 }
@@ -294,6 +417,7 @@ function scheduleRender() {
 }
 
 function releaseSessionMemory() {
+  initGeneration++;
   if (rafRenderId !== 0) {
     cancelAnimationFrame(rafRenderId);
     rafRenderId = 0;
@@ -302,6 +426,13 @@ function releaseSessionMemory() {
   isDrawingOp = false;
   draftOp = null;
   dragStart = null;
+  selectionTransformHandle = null;
+  selectionTransformOrigin = null;
+  isTransformingOp = false;
+  opTransformHandle = null;
+  opTransformOriginal = null;
+  opTransformPreview = null;
+  selectedOpIndex.value = -1;
   selection = null;
   hoverWindowRect = null;
   pendingTextPos = null;
@@ -311,6 +442,7 @@ function releaseSessionMemory() {
   scrollBarVisible.value = false;
   if (baseImage) {
     baseImage.onload = null;
+    baseImage.onerror = null;
     baseImage.src = '';
     baseImage = null;
   }
@@ -350,7 +482,7 @@ function commitInlineText(save: boolean) {
   const txt = textInputValue.value.trim();
   textInputVisible.value = false;
   if (save && txt && pendingTextPos) {
-    annotationState.push({
+    const count = annotationState.push({
       kind: 'text',
       x: pendingTextPos.x,
       y: pendingTextPos.y,
@@ -358,6 +490,7 @@ function commitInlineText(save: boolean) {
       color: hexToRgba(activeColorHex.value),
       font_size: Math.max(16, strokeWidth.value * 5),
     });
+    selectedOpIndex.value = count - 1;
     syncUndoRedo();
     renderScene();
   }
@@ -478,15 +611,84 @@ async function handleCancel() {
 }
 
 function handleUndo() {
+  commitInlineText(true);
   annotationState.undo();
   syncUndoRedo();
   renderScene();
 }
 
 function handleRedo() {
+  commitInlineText(true);
   annotationState.redo();
   syncUndoRedo();
   renderScene();
+}
+
+function handleDeleteSelected() {
+  if (selectedOpIndex.value < 0) return;
+  annotationState.removeAt(selectedOpIndex.value);
+  selectedOpIndex.value = -1;
+  syncUndoRedo();
+  renderScene();
+}
+
+function findTopmostOpAt(pt: Point, tolerance: number): number {
+  const ops = annotationState.getOps();
+  for (let i = ops.length - 1; i >= 0; i--) {
+    if (hitTestOp(ops[i], pt, tolerance)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function isPointInsideRect(pt: Point, r: Rect): boolean {
+  return pt.x >= r.x && pt.x <= r.x + r.width && pt.y >= r.y && pt.y <= r.y + r.height;
+}
+
+function updateHoverCursor(pt: Point) {
+  const handleRadius = getHandleRadius();
+
+  if (phase.value === 'select') {
+    canvasCursor.value = 'crosshair';
+    return;
+  }
+
+  if (phase.value === 'annotate') {
+    const ops = annotationState.getOps();
+    if (selectedOpIndex.value >= 0 && selectedOpIndex.value < ops.length) {
+      const hitH = hitTestHandle(ops[selectedOpIndex.value], pt, handleRadius);
+      if (hitH && (activeTool.value === 'select' || hitH !== 'move')) {
+        canvasCursor.value = getHandleCursor(hitH);
+        return;
+      }
+    }
+  }
+
+  if (selection && !isHistoryAnnotate.value) {
+    const selHit = hitTestRectHandle(selection, pt, handleRadius, handleRadius);
+    if (selHit) {
+      canvasCursor.value = getHandleCursor(selHit);
+      return;
+    }
+  }
+
+  if (phase.value === 'scroll_ready' && selection) {
+    canvasCursor.value = isPointInsideRect(pt, selection) ? 'move' : 'crosshair';
+    return;
+  }
+
+  if (phase.value === 'annotate' && selection && isPointInsideRect(pt, selection)) {
+    if (activeTool.value === 'select') {
+      const hitIdx = findTopmostOpAt(pt, handleRadius);
+      canvasCursor.value = hitIdx >= 0 || !isHistoryAnnotate.value ? 'move' : 'default';
+      return;
+    }
+    canvasCursor.value = activeTool.value === 'text' ? 'text' : 'crosshair';
+    return;
+  }
+
+  canvasCursor.value = 'default';
 }
 
 function onPointerDown(e: PointerEvent) {
@@ -494,8 +696,41 @@ function onPointerDown(e: PointerEvent) {
   if (e.button !== 0 || !payload || !canvas) return;
   commitInlineText(true);
   const pt = clientToCanvasPoint(e.clientX, e.clientY);
+  const handleRadius = getHandleRadius();
 
-  if (phase.value === 'select' || phase.value === 'scroll_ready') {
+  // 1. Initial select phase: drag out a new selection
+  if (phase.value === 'select') {
+    isSelectingDrag = true;
+    dragStart = pt;
+    selection = { x: pt.x, y: pt.y, width: 0, height: 0 };
+    hoverWindowRect = null;
+    canvas.setPointerCapture(e.pointerId);
+    renderScene();
+    return;
+  }
+
+  // 2. Scroll-ready phase: allow 8-handle resize, move inside selection, or re-drag outside
+  if (phase.value === 'scroll_ready' && selection) {
+    const selHit = hitTestRectHandle(selection, pt, handleRadius, handleRadius);
+    if (selHit) {
+      selectionTransformHandle = selHit;
+      selectionTransformOrigin = { ...selection };
+      dragStart = pt;
+      canvas.setPointerCapture(e.pointerId);
+      canvasCursor.value = getHandleCursor(selHit);
+      renderScene();
+      return;
+    }
+    if (isPointInsideRect(pt, selection)) {
+      selectionTransformHandle = 'move';
+      selectionTransformOrigin = { ...selection };
+      dragStart = pt;
+      canvas.setPointerCapture(e.pointerId);
+      canvasCursor.value = 'move';
+      renderScene();
+      return;
+    }
+    // Clicked outside selection: start a fresh selection drag
     isSelectingDrag = true;
     dragStart = pt;
     selection = { x: pt.x, y: pt.y, width: 0, height: 0 };
@@ -506,18 +741,84 @@ function onPointerDown(e: PointerEvent) {
     return;
   }
 
+  // 3. Annotate phase
   if (phase.value === 'annotate' && selection) {
-    if (
-      pt.x < selection.x ||
-      pt.x > selection.x + selection.width ||
-      pt.y < selection.y ||
-      pt.y > selection.y + selection.height
-    ) {
+    const ops = annotationState.getOps();
+
+    // 3a. Check active selected annotation's handles first (allows rotating/resizing even near selection border)
+    if (selectedOpIndex.value >= 0 && selectedOpIndex.value < ops.length) {
+      const selOp = ops[selectedOpIndex.value];
+      const hitH = hitTestHandle(selOp, pt, handleRadius);
+      if (hitH && (activeTool.value === 'select' || hitH !== 'move')) {
+        isTransformingOp = true;
+        opTransformHandle = hitH;
+        opTransformOriginal = selOp;
+        opTransformPreview = selOp;
+        dragStart = pt;
+        canvas.setPointerCapture(e.pointerId);
+        canvasCursor.value = hitH === 'rotate' ? 'grabbing' : getHandleCursor(hitH);
+        renderScene();
+        return;
+      }
+    }
+
+    // 3b. Check capture selection box 8 resize handles or border move
+    if (!isHistoryAnnotate.value) {
+      const selHit = hitTestRectHandle(selection, pt, handleRadius, handleRadius);
+      if (selHit) {
+        selectedOpIndex.value = -1;
+        selectionTransformHandle = selHit;
+        selectionTransformOrigin = { ...selection };
+        dragStart = pt;
+        canvas.setPointerCapture(e.pointerId);
+        canvasCursor.value = getHandleCursor(selHit);
+        renderScene();
+        return;
+      }
+    }
+
+    if (!isPointInsideRect(pt, selection)) {
+      if (selectedOpIndex.value >= 0) {
+        selectedOpIndex.value = -1;
+        renderScene();
+      }
       return;
     }
 
+    // 3c. Select tool: hit existing annotation to select & drag, or move selection box if empty
+    if (activeTool.value === 'select') {
+      const hitIdx = findTopmostOpAt(pt, handleRadius);
+      if (hitIdx >= 0) {
+        selectedOpIndex.value = hitIdx;
+        const targetOp = ops[hitIdx];
+        isTransformingOp = true;
+        opTransformHandle = 'move';
+        opTransformOriginal = targetOp;
+        opTransformPreview = targetOp;
+        dragStart = pt;
+        canvas.setPointerCapture(e.pointerId);
+        canvasCursor.value = 'move';
+        renderScene();
+        return;
+      }
+      selectedOpIndex.value = -1;
+      if (!isHistoryAnnotate.value) {
+        selectionTransformHandle = 'move';
+        selectionTransformOrigin = { ...selection };
+        dragStart = pt;
+        canvas.setPointerCapture(e.pointerId);
+        canvasCursor.value = 'move';
+      }
+      renderScene();
+      return;
+    }
+
+    // 3d. Drawing tools
+    selectedOpIndex.value = -1;
+
     if (activeTool.value === 'text') {
       openInlineTextEditor(pt);
+      renderScene();
       return;
     }
 
@@ -585,7 +886,8 @@ function onPointerDown(e: PointerEvent) {
 }
 
 function onPointerMove(e: PointerEvent) {
-  if (!payload) return;
+  const canvas = canvasRef.value;
+  if (!payload || !canvas) return;
   const pt = clientToCanvasPoint(e.clientX, e.clientY);
 
   if (phase.value === 'select' && !isSelectingDrag) {
@@ -596,6 +898,28 @@ function onPointerMove(e: PointerEvent) {
 
   if (isSelectingDrag && dragStart) {
     selection = clampRectToCanvas(normalizeRect(dragStart.x, dragStart.y, pt.x, pt.y));
+    scheduleRender();
+    return;
+  }
+
+  if (selectionTransformHandle && selectionTransformOrigin && dragStart) {
+    const dx = pt.x - dragStart.x;
+    const dy = pt.y - dragStart.y;
+    selection = resizeRectByHandle(
+      selectionTransformOrigin,
+      selectionTransformHandle,
+      dx,
+      dy,
+      canvas.width,
+      canvas.height,
+      6,
+    );
+    scheduleRender();
+    return;
+  }
+
+  if (isTransformingOp && opTransformOriginal && opTransformHandle && dragStart) {
+    opTransformPreview = transformOp(opTransformOriginal, opTransformHandle, dragStart, pt);
     scheduleRender();
     return;
   }
@@ -614,14 +938,31 @@ function onPointerMove(e: PointerEvent) {
       draftOp.points.push([pt.x, pt.y]);
     }
     scheduleRender();
+    return;
   }
+
+  updateHoverCursor(pt);
 }
 
 function resetActiveDragState() {
-  if (!isSelectingDrag && !isDrawingOp && !draftOp) return;
+  if (
+    !isSelectingDrag &&
+    !isDrawingOp &&
+    !draftOp &&
+    !selectionTransformHandle &&
+    !isTransformingOp
+  ) {
+    return;
+  }
   isSelectingDrag = false;
   isDrawingOp = false;
   draftOp = null;
+  selectionTransformHandle = null;
+  selectionTransformOrigin = null;
+  isTransformingOp = false;
+  opTransformHandle = null;
+  opTransformOriginal = null;
+  opTransformPreview = null;
   dragStart = null;
   scheduleRender();
 }
@@ -654,10 +995,35 @@ function onPointerUp(e: PointerEvent) {
 
     if (selection) {
       phase.value = isScrollMode.value ? 'scroll_ready' : 'annotate';
-      hintText.value = isScrollMode.value
-        ? '已选定滚动区域 · 点击“开始滚动截图”或重新拖拽框选'
-        : '选择工具标注，Enter 复制 · Esc 取消';
     }
+    renderScene();
+    return;
+  }
+
+  if (selectionTransformHandle && selectionTransformOrigin && dragStart) {
+    selectionTransformHandle = null;
+    selectionTransformOrigin = null;
+    dragStart = null;
+    const pt = clientToCanvasPoint(e.clientX, e.clientY);
+    updateHoverCursor(pt);
+    renderScene();
+    return;
+  }
+
+  if (isTransformingOp && opTransformOriginal && opTransformHandle && dragStart) {
+    const pt = clientToCanvasPoint(e.clientX, e.clientY);
+    const movedEnough = Math.hypot(pt.x - dragStart.x, pt.y - dragStart.y) >= 1;
+    if (movedEnough && selectedOpIndex.value >= 0) {
+      const updated = transformOp(opTransformOriginal, opTransformHandle, dragStart, pt);
+      annotationState.replaceAt(selectedOpIndex.value, updated);
+      syncUndoRedo();
+    }
+    isTransformingOp = false;
+    opTransformHandle = null;
+    opTransformOriginal = null;
+    opTransformPreview = null;
+    dragStart = null;
+    updateHoverCursor(pt);
     renderScene();
     return;
   }
@@ -674,8 +1040,22 @@ function onPointerUp(e: PointerEvent) {
             ? draftOp.text.length > 0
             : draftOp.width >= 3 && draftOp.height >= 3;
     if (valid) {
-      annotationState.push(draftOp);
+      const count = annotationState.push(draftOp);
+      if (
+        draftOp.kind === 'rect' ||
+        draftOp.kind === 'arrow' ||
+        draftOp.kind === 'brush' ||
+        draftOp.kind === 'text'
+      ) {
+        selectedOpIndex.value = count - 1;
+      }
       syncUndoRedo();
+    } else {
+      const pt = clientToCanvasPoint(e.clientX, e.clientY);
+      const hitIdx = findTopmostOpAt(pt, getHandleRadius());
+      if (hitIdx >= 0) {
+        selectedOpIndex.value = hitIdx;
+      }
     }
     draftOp = null;
     renderScene();
@@ -709,13 +1089,21 @@ function onWindowKeydown(e: KeyboardEvent) {
       annotationState.count() === 0
     ) {
       selection = null;
+      selectedOpIndex.value = -1;
       phase.value = 'select';
-      hintText.value = '拖拽框选区域或悬停窗口自动识别 · Esc 取消';
       renderScene();
     } else {
       handleCancel();
     }
     return;
+  }
+  if ((e.key === 'Delete' || e.key === 'Backspace') && selectedOpIndex.value >= 0) {
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+      e.preventDefault();
+      handleDeleteSelected();
+      return;
+    }
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
     e.preventDefault();
@@ -752,7 +1140,40 @@ async function syncExportFormatFromSettings() {
   }
 }
 
+function waitNextPaintTick(): Promise<void> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(done, 20);
+    requestAnimationFrame(done);
+  });
+}
+
+async function revealOverlayAfterPaint(gen: number) {
+  await waitNextPaintTick();
+  if (gen !== initGeneration) return;
+  try {
+    await showOverlayReady();
+  } catch {
+    // Ignore outside Tauri host
+  }
+  if (gen !== initGeneration) return;
+  positionFloatingElements();
+  requestAnimationFrame(() => {
+    if (gen === initGeneration) {
+      positionFloatingElements();
+    }
+  });
+}
+
 async function initOverlay(modeOverride?: string | null) {
+  const gen = ++initGeneration;
+
   const modeParam =
     modeOverride !== undefined
       ? modeOverride
@@ -760,6 +1181,7 @@ async function initOverlay(modeOverride?: string | null) {
   isScrollMode.value = modeParam === 'scroll';
 
   await syncExportFormatFromSettings();
+  if (gen !== initGeneration) return;
 
   if (rafRenderId !== 0) {
     cancelAnimationFrame(rafRenderId);
@@ -769,12 +1191,20 @@ async function initOverlay(modeOverride?: string | null) {
   isDrawingOp = false;
   draftOp = null;
   dragStart = null;
+  selectionTransformHandle = null;
+  selectionTransformOrigin = null;
+  isTransformingOp = false;
+  opTransformHandle = null;
+  opTransformOriginal = null;
+  opTransformPreview = null;
+  selectedOpIndex.value = -1;
   hoverWindowRect = null;
   textInputVisible.value = false;
 
   const nextPayload =
     (await getActiveCaptureSession()) ??
     (await startCaptureSession(isScrollMode.value ? 'scroll' : 'region'));
+  if (gen !== initGeneration) return;
 
   payload = nextPayload;
   isHistoryAnnotate.value = Boolean(nextPayload.is_history);
@@ -791,27 +1221,40 @@ async function initOverlay(modeOverride?: string | null) {
 
   if (baseImage) {
     baseImage.onload = null;
+    baseImage.onerror = null;
     baseImage.src = '';
     baseImage = null;
   }
 
   const img = new Image();
   img.onload = () => {
+    if (gen !== initGeneration) return;
     baseImage = img;
     if (payload?.initial_crop && !isScrollMode.value) {
       selection = clampRectToCanvas(payload.initial_crop);
       phase.value = 'annotate';
-      hintText.value = '标注编辑模式 · Enter 复制 · Esc 关闭';
-    } else if (isScrollMode.value) {
-      selection = null;
-      phase.value = 'select';
-      hintText.value = '拖拽框选或悬停选择要滚动截图的窗口区域 · Esc 取消';
+      hoverWindowRect = null;
     } else {
       selection = null;
       phase.value = 'select';
-      hintText.value = '拖拽框选区域或悬停窗口自动识别 · Esc 取消';
+      if (payload?.cursor_pos) {
+        const localCursor: Point = {
+          x: payload.cursor_pos[0] - payload.virtual_bounds.x,
+          y: payload.cursor_pos[1] - payload.virtual_bounds.y,
+        };
+        hoverWindowRect = findWindowAtCanvasPoint(localCursor);
+      } else {
+        hoverWindowRect = null;
+      }
     }
     renderScene();
+    revealOverlayAfterPaint(gen).catch((err) => {
+      console.error('Show overlay ready failed:', err);
+    });
+  };
+  img.onerror = () => {
+    if (gen !== initGeneration) return;
+    revealOverlayAfterPaint(gen).catch(() => {});
   };
   img.src = nextPayload.image_data_url;
 }
@@ -872,13 +1315,13 @@ onBeforeUnmount(() => {
     <canvas
       id="overlay-canvas"
       ref="canvasRef"
+      :style="{ cursor: canvasCursor }"
       @pointerdown="onPointerDown"
       @pointermove="onPointerMove"
       @pointerup="onPointerUp"
       @pointercancel="onPointerCancel"
       @dblclick="onCanvasDblClick"
     />
-    <div id="overlay-hint" class="overlay-hint">{{ hintText }}</div>
     <div
       id="selection-info"
       class="selection-info-tag"
@@ -940,6 +1383,16 @@ onBeforeUnmount(() => {
       </button>
       <button id="btn-redo" class="btn btn-sm" type="button" :disabled="!canRedo" @click="handleRedo">
         重做
+      </button>
+      <button
+        v-if="hasSelectedOp"
+        id="btn-delete-op"
+        class="btn btn-sm btn-danger"
+        type="button"
+        title="删除选中标注 (Delete)"
+        @click="handleDeleteSelected"
+      >
+        删除
       </button>
 
       <span class="toolbar-sep" />

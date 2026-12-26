@@ -375,12 +375,53 @@ fn controlled_scrollable_win32_window_captures_stitches_saves_and_copies_clipboa
 
     let wheel_hits = state.wheel_events.load(Ordering::SeqCst);
     let (stitched, stitch_meta) = match result {
-        Ok(pair) => {
+        Ok(pair) if wheel_hits > 0 => {
             unsafe {
                 let _ = PostMessageW(Some(HWND(raw_hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
             let _ = win_thread.join();
             pair
+        }
+        Ok(_) => {
+            // OS/sandbox silently dropped SetCursorPos/SendInput(MOUSEEVENTF_WHEEL) without error
+            // (so the test HWND saw 0 wheel events); drive the same controlled Win32 window via
+            // direct WM_MOUSEWHEEL messages and capture_region + stitch_frames.
+            eprintln!(
+                "SendInput delivered 0 wheel events to test HWND; verifying controlled Win32 scroll window via WM_MOUSEWHEEL + capture_region + stitch_frames"
+            );
+            let mut frames = Vec::new();
+            frames.push(sniplet_lib::capture::capture_region(client_rect).expect("capture frame 0"));
+            let wheel_wparam = WPARAM((((-120i16) as u16) as usize) << 16);
+            for step in 1..=4 {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(raw_hwnd as *mut _)),
+                        WM_MOUSEWHEEL,
+                        wheel_wparam,
+                        LPARAM(0),
+                    );
+                }
+                for _ in 0..30 {
+                    if state.wheel_events.load(Ordering::SeqCst) >= step {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                frames.push(
+                    sniplet_lib::capture::capture_region(client_rect).expect("capture scrolled frame"),
+                );
+            }
+            unsafe {
+                let _ = PostMessageW(Some(HWND(raw_hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            let _ = win_thread.join();
+            assert!(
+                state.wheel_events.load(Ordering::SeqCst) >= 4,
+                "controlled Win32 window should process WM_MOUSEWHEEL events"
+            );
+            stitch_frames(&frames, &StitchConfig::default())
+                .expect("stitch_frames on controlled Win32 window captures")
         }
         Err(SnipletError::Win32Error(ref msg))
             if wheel_hits == 0 && msg.contains("SendInput") =>
@@ -463,4 +504,192 @@ fn controlled_scrollable_win32_window_captures_stitches_saves_and_copies_clipboa
         }
         Err(err) => panic!("unexpected clipboard error: {err:?}"),
     }
+}
+
+/// Builds a synthetic IDE-like frame with rich static left & right sidebars, top header,
+/// bottom status bar, scrollbar, and an inner scrolling editor pane.
+fn slice_ide_frame_with_sidebars(
+    inner_canvas: &RgbaImageData,
+    frame_w: u32,
+    frame_h: u32,
+    left_sidebar_w: u32,
+    right_sidebar_w: u32,
+    top_static: u32,
+    bottom_static: u32,
+    scroll_y: u32,
+    cursor_blink_on: bool,
+) -> RgbaImageData {
+    let inner_x0 = left_sidebar_w;
+    let inner_x1 = frame_w - right_sidebar_w;
+    let dyn_h = frame_h - top_static - bottom_static;
+    let mut pixels = vec![0u8; (frame_w * frame_h * 4) as usize];
+
+    for y in 0..frame_h {
+        for x in 0..frame_w {
+            let idx = ((y * frame_w + x) * 4) as usize;
+            if y < top_static {
+                // Static IDE title/tab bar
+                let v = (32 + ((x / 20) % 4) * 8) as u8;
+                pixels[idx] = v;
+                pixels[idx + 1] = v + 6;
+                pixels[idx + 2] = v + 14;
+                pixels[idx + 3] = 255;
+            } else if y >= top_static + dyn_h {
+                // Static status bar
+                pixels[idx] = 20;
+                pixels[idx + 1] = 88;
+                pixels[idx + 2] = 160;
+                pixels[idx + 3] = 255;
+            } else if x < inner_x0 {
+                // High-contrast static left file-explorer sidebar (rich vertical structure that
+                // would destroy correlation if not trimmed!)
+                let row_band = (y / 14) % 7;
+                let r = (24 + row_band * 22 + ((x * 5) % 40)) as u8;
+                let g = (28 + ((y * 13) % 90)) as u8;
+                let b = (36 + ((x * 7 + y * 3) % 110)) as u8;
+                pixels[idx] = r;
+                pixels[idx + 1] = g;
+                pixels[idx + 2] = b;
+                pixels[idx + 3] = 255;
+            } else if x >= inner_x1 {
+                // High-contrast static right chat/outline panel + scrollbar
+                let row_band = (y / 18) % 6;
+                let r = (30 + ((x * 11 + y * 7) % 120)) as u8;
+                let g = (30 + row_band * 26) as u8;
+                let b = (40 + ((y * 17) % 100)) as u8;
+                pixels[idx] = r;
+                pixels[idx + 1] = g;
+                pixels[idx + 2] = b;
+                pixels[idx + 3] = 255;
+            } else {
+                let sy = scroll_y + (y - top_static);
+                let sx = x - inner_x0;
+                let src = ((sy * inner_canvas.width + sx) * 4) as usize;
+                pixels[idx..idx + 4].copy_from_slice(&inner_canvas.pixels[src..src + 4]);
+            }
+        }
+    }
+
+    // Optional blinking text caret & highlight badge inside the editor
+    if cursor_blink_on {
+        for y in (top_static + 40)..(top_static + 58).min(frame_h) {
+            for x in (inner_x0 + 24)..(inner_x0 + 36).min(inner_x1) {
+                let idx = ((y * frame_w + x) * 4) as usize;
+                pixels[idx] = 250;
+                pixels[idx + 1] = 250;
+                pixels[idx + 2] = 250;
+                pixels[idx + 3] = 255;
+            }
+        }
+    }
+
+    RgbaImageData::new(frame_w, frame_h, pixels).unwrap()
+}
+
+#[test]
+fn stitch_ide_with_wide_static_sidebars_and_inner_scrolling_pane() {
+    let frame_w = 640u32;
+    let frame_h = 320u32;
+    let left_w = 180u32; // 28% static left sidebar
+    let right_w = 200u32; // 31% static right panel (total ~59% width static!)
+    let inner_w = frame_w - left_w - right_w; // 260px inner scrolling pane
+    let top_s = 32u32;
+    let bot_s = 24u32;
+
+    let inner_canvas = build_reference_long_canvas(inner_w, 900);
+    let offsets = [0u32, 84, 168, 240];
+    let frames: Vec<RgbaImageData> = offsets
+        .iter()
+        .map(|&off| {
+            slice_ide_frame_with_sidebars(
+                &inner_canvas,
+                frame_w,
+                frame_h,
+                left_w,
+                right_w,
+                top_s,
+                bot_s,
+                off,
+                false,
+            )
+        })
+        .collect();
+
+    let cfg = StitchConfig::default();
+    let (stitched, meta) =
+        stitch_frames(&frames, &cfg).expect("IDE frames with static sidebars must stitch cleanly");
+
+    assert_eq!(stitched.width, frame_w, "output must preserve full frame width");
+    assert_eq!(meta.detected_top_static, top_s);
+    assert_eq!(meta.detected_bottom_static, bot_s);
+    assert_eq!(meta.frame_shifts, vec![84, 84, 72]);
+    assert_eq!(stitched.height, frame_h + 84 + 84 + 72);
+
+    // Verify inner scrolling pane pixels match reference canvas seamlessly across stitch boundaries
+    for dy in [10usize, 120, 260, 420] {
+        let st_y = top_s as usize + dy;
+        for sx in 0..inner_w as usize {
+            let st_idx = (st_y * frame_w as usize + (left_w as usize + sx)) * 4;
+            let ref_idx = (dy * inner_w as usize + sx) * 4;
+            assert_eq!(
+                &stitched.pixels[st_idx..st_idx + 4],
+                &inner_canvas.pixels[ref_idx..ref_idx + 4],
+                "stitched inner pane mismatch at ({sx}, dy={dy})"
+            );
+        }
+    }
+}
+
+#[test]
+fn stitch_handles_cursor_blink_static_frames_without_failing() {
+    let frame_w = 480u32;
+    let frame_h = 280u32;
+    let left_w = 120u32;
+    let right_w = 120u32;
+    let inner_w = frame_w - left_w - right_w;
+    let top_s = 24u32;
+    let bot_s = 20u32;
+
+    let inner_canvas = build_reference_long_canvas(inner_w, 800);
+
+    // Case 1: Frame 0 -> Frame 1 has NO scroll, only cursor blink / small UI highlight,
+    // followed by normal scrolling on Frame 2 and Frame 3.
+    let f0 = slice_ide_frame_with_sidebars(
+        &inner_canvas, frame_w, frame_h, left_w, right_w, top_s, bot_s, 0, false,
+    );
+    let f1_blink = slice_ide_frame_with_sidebars(
+        &inner_canvas, frame_w, frame_h, left_w, right_w, top_s, bot_s, 0, true,
+    );
+    let f2 = slice_ide_frame_with_sidebars(
+        &inner_canvas, frame_w, frame_h, left_w, right_w, top_s, bot_s, 72, false,
+    );
+    let f3 = slice_ide_frame_with_sidebars(
+        &inner_canvas, frame_w, frame_h, left_w, right_w, top_s, bot_s, 144, false,
+    );
+
+    let (stitched, meta) = stitch_frames(&[f0.clone(), f1_blink.clone(), f2, f3], &StitchConfig::default())
+        .expect("cursor-blink static frame between scrolled frames should be skipped cleanly");
+    assert_eq!(meta.frame_shifts, vec![0, 72, 72]);
+    assert_eq!(stitched.height, frame_h + 144);
+    assert_eq!(stitched.width, frame_w);
+
+    // Case 2: Only 2 frames captured where user stopped or pane could not scroll, with cursor blink
+    // + a small localized tooltip/noise box (simulating shift_0 mad ~3.4, ncc ~0.87).
+    let mut f1_noisy = f0.clone();
+    for y in (top_s + 30)..(top_s + 72) {
+        for x in (left_w + 20)..(left_w + 130) {
+            let idx = ((y * frame_w + x) * 4) as usize;
+            f1_noisy.pixels[idx] = 245;
+            f1_noisy.pixels[idx + 1] = 245;
+            f1_noisy.pixels[idx + 2] = 245;
+            f1_noisy.pixels[idx + 3] = 255;
+        }
+    }
+    let (single_eff, single_meta) =
+        stitch_frames(&[f0.clone(), f1_noisy], &StitchConfig::default())
+            .expect("single effective frame with localized cursor/tooltip noise should return frame 0");
+    assert_eq!(single_meta.frame_shifts, vec![0]);
+    assert_eq!(single_eff.height, frame_h);
+    assert_eq!(single_eff.width, frame_w);
+    assert_eq!(single_eff.pixels, f0.pixels);
 }

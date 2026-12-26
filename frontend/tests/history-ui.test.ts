@@ -7,6 +7,16 @@ import {
   formatSourceLabel,
   formatTimestamp,
 } from '../src/lib/history-model';
+import {
+  LIGHTBOX_MAX_ZOOM,
+  LIGHTBOX_MIN_ZOOM,
+  clampLightboxZoom,
+  isInteractiveTitlebarTarget,
+  resolveAdjacentPreviewId,
+  resolvePreviewIdAfterDelete,
+  stepLightboxZoom,
+} from '../src/views/HistoryView.vue';
+import { formatFriendlyScrollError } from '../src/views/ScrollView.vue';
 import type { HistoryEntry } from '../src/types/sniplet';
 
 function makeEntries(total: number): HistoryEntry[] {
@@ -74,5 +84,76 @@ describe('history-model', () => {
     const formatted = formatTimestamp(1_700_000_000_000);
     expect(formatted).toMatch(/^\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
     expect(formatTimestamp(0)).toBe('');
+  });
+});
+
+describe('history lightbox & titlebar helpers', () => {
+  it('clampLightboxZoom and stepLightboxZoom clamp within valid zoom bounds', () => {
+    expect(clampLightboxZoom(1)).toBe(1);
+    expect(clampLightboxZoom(0.01)).toBe(LIGHTBOX_MIN_ZOOM);
+    expect(clampLightboxZoom(99)).toBe(LIGHTBOX_MAX_ZOOM);
+    expect(clampLightboxZoom(Number.NaN)).toBe(1);
+
+    expect(stepLightboxZoom(1, 'in')).toBe(1.25);
+    expect(stepLightboxZoom(1, 'out')).toBe(0.8);
+    expect(stepLightboxZoom(LIGHTBOX_MAX_ZOOM, 'in')).toBe(LIGHTBOX_MAX_ZOOM);
+    expect(stepLightboxZoom(LIGHTBOX_MIN_ZOOM, 'out')).toBe(LIGHTBOX_MIN_ZOOM);
+  });
+
+  it('resolveAdjacentPreviewId navigates prev/next and stops at boundaries', () => {
+    const list = makeEntries(3); // entry-3, entry-2, entry-1
+    expect(resolveAdjacentPreviewId(list, 'entry-3', -1)).toBeNull();
+    expect(resolveAdjacentPreviewId(list, 'entry-3', 1)).toBe('entry-2');
+    expect(resolveAdjacentPreviewId(list, 'entry-2', -1)).toBe('entry-3');
+    expect(resolveAdjacentPreviewId(list, 'entry-2', 1)).toBe('entry-1');
+    expect(resolveAdjacentPreviewId(list, 'entry-1', 1)).toBeNull();
+    expect(resolveAdjacentPreviewId(list, 'missing', 1)).toBeNull();
+    expect(resolveAdjacentPreviewId([], 'entry-1', 1)).toBeNull();
+  });
+
+  it('resolvePreviewIdAfterDelete advances to neighbor or closes when empty', () => {
+    const list = makeEntries(3); // entry-3, entry-2, entry-1
+    expect(resolvePreviewIdAfterDelete(list, 'entry-3')).toBe('entry-2');
+    expect(resolvePreviewIdAfterDelete(list, 'entry-2')).toBe('entry-1');
+    expect(resolvePreviewIdAfterDelete(list, 'entry-1')).toBe('entry-2');
+    expect(resolvePreviewIdAfterDelete(makeEntries(1), 'entry-1')).toBeNull();
+    expect(resolvePreviewIdAfterDelete(list, 'missing')).toBeNull();
+  });
+
+  it('isInteractiveTitlebarTarget distinguishes interactive elements from drag regions', () => {
+    const buttonLike = {
+      closest: (selector: string) => (selector.includes('button') ? {} : null),
+    } as unknown as EventTarget;
+    const headerDivLike = {
+      closest: () => null,
+    } as unknown as EventTarget;
+
+    expect(isInteractiveTitlebarTarget(buttonLike)).toBe(true);
+    expect(isInteractiveTitlebarTarget(headerDivLike)).toBe(false);
+    expect(isInteractiveTitlebarTarget(null)).toBe(false);
+  });
+});
+
+describe('scroll HUD error formatting', () => {
+  it('formatFriendlyScrollError translates technical stitch and state errors to Chinese', () => {
+    expect(
+      formatFriendlyScrollError(
+        'scroll stitch failed: failed to find confident overlap between frame 0 and frame 1',
+      ),
+    ).toContain('未找到有效的滚动重叠区域');
+
+    expect(formatFriendlyScrollError({ code: 'not_found', message: 'no active scroll' })).toContain(
+      '当前没有可导出的滚动截图',
+    );
+
+    expect(formatFriendlyScrollError({ code: 'cancelled', message: 'cancelled' })).toBe(
+      '已取消操作',
+    );
+
+    expect(formatFriendlyScrollError('invalid region bounds')).toContain('截图选区无效');
+    expect(formatFriendlyScrollError('错误: 权限不足')).toBe('权限不足');
+    expect(formatFriendlyScrollError('unknown transport timeout')).toBe(
+      '滚动截图失败：unknown transport timeout',
+    );
   });
 });
