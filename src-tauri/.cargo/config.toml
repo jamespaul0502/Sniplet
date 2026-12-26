@@ -1,0 +1,7 @@
+[build]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[patch.crates-io]
+serde = { path = "C:/Users/Jamespaul/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229" }
+serde_core = { path = "C:/Users/Jamespaul/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_core-1.0.229" }
+serde_derive = { path = "C:/Users/Jamespaul/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde_derive-1.0.229" }

@@ -1,0 +1,197 @@
+import type {
+  BackendAnnotationOp,
+  CaptureSessionPayload,
+  ExportFormat,
+  HistoryEntry,
+  LifecycleStatus,
+  Rect,
+  ScrollCaptureStatus,
+  ScrollExportAction,
+  WindowInfo,
+} from '../types/sniplet';
+
+export interface TauriWindowHandle {
+  startDragging?: () => Promise<void>;
+  startResizeDragging?: (direction: string) => Promise<void>;
+}
+
+interface TauriGlobal {
+  core?: {
+    invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  };
+  webviewWindow?: {
+    getCurrentWebviewWindow?: () => TauriWindowHandle | null;
+  };
+  window?: {
+    getCurrentWebviewWindow?: () => TauriWindowHandle | null;
+    getCurrentWindow?: () => TauriWindowHandle | null;
+  };
+}
+
+declare global {
+  interface Window {
+    __TAURI__?: TauriGlobal;
+  }
+}
+
+function getTauriCore() {
+  const tauri = typeof window !== 'undefined' ? window.__TAURI__ : undefined;
+  if (!tauri?.core?.invoke) {
+    throw new Error('Tauri IPC bridge (window.__TAURI__.core.invoke) is unavailable');
+  }
+  return tauri.core;
+}
+
+export function getCurrentWindowHandle(): TauriWindowHandle | null {
+  try {
+    const t = typeof window !== 'undefined' ? window.__TAURI__ : undefined;
+    return (
+      t?.webviewWindow?.getCurrentWebviewWindow?.() ??
+      t?.window?.getCurrentWebviewWindow?.() ??
+      t?.window?.getCurrentWindow?.() ??
+      null
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function invokeCommand<T = unknown>(
+  cmd: string,
+  args: Record<string, unknown> = {},
+): Promise<T> {
+  const core = getTauriCore();
+  return core.invoke<T>(cmd, args);
+}
+
+// Capture
+export const startCaptureSession = (mode: string) =>
+  invokeCommand<CaptureSessionPayload>('start_capture_session', { mode });
+
+export const getActiveCaptureSession = () =>
+  invokeCommand<CaptureSessionPayload | null>('get_active_capture_session');
+
+export const captureRegionNow = (rect: Rect) =>
+  invokeCommand<string>('capture_region_now', { rect });
+
+export const enumerateWindows = () =>
+  invokeCommand<WindowInfo[]>('enumerate_windows_cmd');
+
+export const captureWindow = (hwnd: number) =>
+  invokeCommand<string>('capture_window_cmd', { hwnd });
+
+export const triggerRegionCapture = () =>
+  invokeCommand<void>('trigger_region_capture_cmd');
+
+export const triggerFullscreenCapture = () =>
+  invokeCommand<void>('trigger_fullscreen_capture_cmd');
+
+export const openScrollCaptureMode = () =>
+  invokeCommand<void>('open_scroll_capture_mode');
+
+export const hideOverlay = () =>
+  invokeCommand<void>('hide_overlay_cmd');
+
+// Annotate / Export
+export const exportAnnotatedImage = (
+  sessionId: string,
+  cropRect: Rect,
+  ops: BackendAnnotationOp[],
+) => invokeCommand<string>('export_annotated_image', { sessionId, cropRect, ops });
+
+export const saveImageDialogOrPath = (
+  sessionId: string,
+  cropRect: Rect,
+  ops: BackendAnnotationOp[],
+  path: string | null = null,
+  format: ExportFormat = 'png',
+) => invokeCommand<string | null>('save_image_dialog_or_path', { sessionId, cropRect, ops, path, format });
+
+export const copyAnnotatedToClipboard = (
+  sessionId: string,
+  cropRect: Rect,
+  ops: BackendAnnotationOp[],
+) => invokeCommand<void>('copy_annotated_to_clipboard', { sessionId, cropRect, ops });
+
+export const readClipboardImageDataUrl = () =>
+  invokeCommand<string>('read_clipboard_image_data_url');
+
+// Pin
+export const pinAnnotatedImage = (
+  sessionId: string,
+  cropRect: Rect,
+  ops: BackendAnnotationOp[],
+  screenPos: Rect | null = null,
+) => invokeCommand<string>('pin_annotated_image', { sessionId, cropRect, ops, screenPos });
+
+export const getPinData = (pinId: string) =>
+  invokeCommand<string>('get_pin_data', { pinId });
+
+export const movePinWindow = (pinId: string, x: number, y: number) =>
+  invokeCommand<void>('move_pin_window', { pinId, x, y });
+
+export const resizePinWindow = (pinId: string, width: number, height: number) =>
+  invokeCommand<void>('resize_pin_window', { pinId, width, height });
+
+export const closePinWindow = (pinId: string) =>
+  invokeCommand<void>('close_pin_window', { pinId });
+
+export const copyPinImage = (pinId: string) =>
+  invokeCommand<void>('copy_pin_image', { pinId });
+
+export const savePinImage = (
+  pinId: string,
+  path: string | null = null,
+  format: ExportFormat = 'png',
+) => invokeCommand<string | null>('save_pin_image', { pinId, path, format });
+
+// Scroll
+export const startScrollCapture = (region: Rect) =>
+  invokeCommand<void>('start_scroll_capture', { region });
+
+export const stopScrollCapture = () =>
+  invokeCommand<ScrollCaptureStatus>('stop_scroll_capture');
+
+export const getScrollCaptureStatus = () =>
+  invokeCommand<ScrollCaptureStatus>('get_scroll_capture_status');
+
+export const exportScrollResult = (
+  action: ScrollExportAction,
+  path: string | null = null,
+  format: ExportFormat | null = null,
+) => invokeCommand<string | null>('export_scroll_result', { action, path, format });
+
+export const closeScrollHud = () =>
+  invokeCommand<void>('close_scroll_hud_cmd');
+
+// History
+export const listHistory = () =>
+  invokeCommand<HistoryEntry[]>('list_history');
+
+export const getHistoryImageDataUrl = (id: string) =>
+  invokeCommand<string>('get_history_image_data_url', { id });
+
+export const copyHistoryItem = (id: string) =>
+  invokeCommand<void>('copy_history_item', { id });
+
+export const saveHistoryItem = (
+  id: string,
+  path: string | null = null,
+  format: ExportFormat = 'png',
+) => invokeCommand<string | null>('save_history_item', { id, path, format });
+
+export const pinHistoryItem = (id: string) =>
+  invokeCommand<string>('pin_history_item', { id });
+
+export const openHistoryForAnnotation = (id: string) =>
+  invokeCommand<void>('open_history_for_annotation', { id });
+
+export const deleteHistoryItem = (id: string) =>
+  invokeCommand<void>('delete_history_item', { id });
+
+// Lifecycle
+export const getLifecycleState = () =>
+  invokeCommand<LifecycleStatus>('get_lifecycle_state');
+
+export const exitApp = () =>
+  invokeCommand<void>('exit_app');
