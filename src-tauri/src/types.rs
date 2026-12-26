@@ -133,6 +133,8 @@ pub struct CaptureSessionPayload {
     pub image_data_url: String,
     pub windows: Vec<WindowInfo>,
     pub initial_crop: Option<RectI32>,
+    #[serde(default)]
+    pub is_history: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,12 +145,205 @@ pub struct HotkeySpec {
 
 impl Default for HotkeySpec {
     fn default() -> Self {
-        // MOD_CONTROL (0x0002) | MOD_SHIFT (0x0004) | MOD_NOREPEAT (0x4000), VK 'A' (0x41)
+        // MOD_NOREPEAT (0x4000), VK_F1 (0x70)
         Self {
-            modifiers: 0x0002 | 0x0004 | 0x4000,
-            vk: 0x41,
+            modifiers: 0x4000,
+            vk: 0x70,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyAction {
+    CaptureRegion,
+    CaptureFullscreen,
+    CaptureScroll,
+    OpenHistory,
+}
+
+impl HotkeyAction {
+    pub const fn id(self) -> i32 {
+        match self {
+            Self::CaptureRegion => 1,
+            Self::CaptureFullscreen => 2,
+            Self::CaptureScroll => 3,
+            Self::OpenHistory => 4,
+        }
+    }
+
+    pub const fn from_id(id: i32) -> Option<Self> {
+        match id {
+            1 => Some(Self::CaptureRegion),
+            2 => Some(Self::CaptureFullscreen),
+            3 => Some(Self::CaptureScroll),
+            4 => Some(Self::OpenHistory),
+            _ => None,
+        }
+    }
+
+    pub const fn all() -> [Self; 4] {
+        [
+            Self::CaptureRegion,
+            Self::CaptureFullscreen,
+            Self::CaptureScroll,
+            Self::OpenHistory,
+        ]
+    }
+}
+
+fn default_shortcut_capture_region() -> String {
+    "F1".to_string()
+}
+
+fn default_shortcut_capture_fullscreen() -> String {
+    "Ctrl+Alt+F".to_string()
+}
+
+fn default_shortcut_capture_scroll() -> String {
+    "Ctrl+Alt+S".to_string()
+}
+
+fn default_shortcut_open_history() -> String {
+    "F2".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShortcutsConfig {
+    #[serde(default = "default_shortcut_capture_region")]
+    pub capture_region: String,
+    #[serde(default = "default_shortcut_capture_fullscreen")]
+    pub capture_fullscreen: String,
+    #[serde(default = "default_shortcut_capture_scroll")]
+    pub capture_scroll: String,
+    #[serde(default = "default_shortcut_open_history")]
+    pub open_history: String,
+}
+
+impl Default for ShortcutsConfig {
+    fn default() -> Self {
+        Self {
+            capture_region: default_shortcut_capture_region(),
+            capture_fullscreen: default_shortcut_capture_fullscreen(),
+            capture_scroll: default_shortcut_capture_scroll(),
+            open_history: default_shortcut_open_history(),
+        }
+    }
+}
+
+pub fn default_save_dir_path() -> std::path::PathBuf {
+    dirs::picture_dir()
+        .or_else(dirs::home_dir)
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Sniplet")
+}
+
+pub fn default_history_dir_path() -> std::path::PathBuf {
+    dirs::data_local_dir()
+        .map(|p| p.join("Sniplet").join("history"))
+        .unwrap_or_else(|| std::env::temp_dir().join("sniplet-history"))
+}
+
+fn default_save_dir_string() -> String {
+    default_save_dir_path().to_string_lossy().into_owned()
+}
+
+fn default_history_dir_string() -> String {
+    default_history_dir_path().to_string_lossy().into_owned()
+}
+
+fn default_export_format() -> ImageFormat {
+    ImageFormat::Png
+}
+
+fn default_jpeg_quality() -> u8 {
+    92
+}
+
+fn default_hide_main_on_capture() -> bool {
+    true
+}
+
+fn default_history_max_items() -> u32 {
+    MAX_HISTORY_ITEMS as u32
+}
+
+fn default_pin_default_opacity() -> u8 {
+    100
+}
+
+fn default_scroll_frame_delay_ms() -> u64 {
+    220
+}
+
+fn default_scroll_max_frames() -> u32 {
+    30
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    #[serde(default)]
+    pub shortcuts: ShortcutsConfig,
+    #[serde(default = "default_save_dir_string")]
+    pub default_save_dir: String,
+    #[serde(default = "default_history_dir_string")]
+    pub history_dir: String,
+    #[serde(default)]
+    pub launch_at_startup: bool,
+    #[serde(default = "default_export_format")]
+    pub default_export_format: ImageFormat,
+    #[serde(default = "default_jpeg_quality")]
+    pub jpeg_quality: u8,
+    #[serde(default)]
+    pub quick_save_without_dialog: bool,
+    #[serde(default = "default_hide_main_on_capture")]
+    pub hide_main_on_capture: bool,
+    #[serde(default = "default_history_max_items")]
+    pub history_max_items: u32,
+    #[serde(default = "default_pin_default_opacity")]
+    pub pin_default_opacity: u8,
+    #[serde(default = "default_scroll_frame_delay_ms")]
+    pub scroll_frame_delay_ms: u64,
+    #[serde(default = "default_scroll_max_frames")]
+    pub scroll_max_frames: u32,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            shortcuts: ShortcutsConfig::default(),
+            default_save_dir: default_save_dir_string(),
+            history_dir: default_history_dir_string(),
+            launch_at_startup: false,
+            default_export_format: default_export_format(),
+            jpeg_quality: default_jpeg_quality(),
+            quick_save_without_dialog: false,
+            hide_main_on_capture: default_hide_main_on_capture(),
+            history_max_items: default_history_max_items(),
+            pin_default_opacity: default_pin_default_opacity(),
+            scroll_frame_delay_ms: default_scroll_frame_delay_ms(),
+            scroll_max_frames: default_scroll_max_frames(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionHotkeyStatus {
+    pub action: HotkeyAction,
+    pub shortcut: String,
+    pub registered: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateSettingsResponse {
+    pub settings: AppSettings,
+    pub hotkey_statuses: Vec<ActionHotkeyStatus>,
+    pub warning: Option<String>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

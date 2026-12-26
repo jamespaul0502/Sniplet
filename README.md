@@ -1,21 +1,37 @@
 # Sniplet
 
-基于 **Tauri v2 + Rust + Vue 3 + TypeScript** 构建的 Windows 桌面截图工具（类似 Snipaste 与微信截图），支持常规截图与标注、无边框置顶贴图、滚动长截图自动拼接以及最多 50 张的截图历史板。
+基于 **Tauri v2 + Rust + Vue 3 + TypeScript** 构建的 Windows 桌面截图工具（类似 Snipaste 与微信截图），支持常规截图与标注、无边框置顶贴图、滚动长截图自动拼接、可自定义偏好设置以及截图历史板。
 
 ## 功能特性
 
-- **系统托盘与全局快捷键**：单实例运行、系统托盘常驻、全局快捷键（默认 `Ctrl+Shift+A`）随时唤起截图，退出时完整释放资源。
+- **系统托盘与多动作全局快捷键**：
+  - 单实例运行、系统托盘常驻（含「设置...」入口与动态快捷键提示），退出时自动停止采集线程并完整释放资源。
+  - 默认全局快捷键：
+    - `F1`：区域 / 窗口截图
+    - `Ctrl+Alt+F`：全屏截图
+    - `Ctrl+Alt+S`：滚动长截图
+    - `F2`：打开截图历史板 / 主窗口
 - **常规截图与基础标注**：
   - 支持自由选区、窗口自动识别（基于 `EnumWindows` + `DWMWA_EXTENDED_FRAME_BOUNDS`）与全屏截图，支持高 DPI（`PerMonitorV2`）。
   - 内置 6 种标注工具：**矩形、箭头、画笔、文字、马赛克、模糊**，支持多色板、线宽调整及**撤销 / 重做**（`Ctrl+Z` / `Ctrl+Y`）。
   - 支持导出到系统剪贴板或保存为本地图片（PNG / JPEG / BMP）。
 - **贴图置顶**：将截图或选区作为独立无边框置顶（`WS_EX_TOPMOST`）悬浮窗口显示在屏幕最前端，支持拖拽移动、滚轮/角标缩放、透明度调节、复制/保存以及独立关闭（不影响托盘主进程）。
 - **滚动截图 / 长截图**：支持选定可滚动区域进行连续捕获并基于重叠区域自动拼接生成长图，支持预览、复制、保存与贴图。
-- **截图历史板（上限 50 张）**：自动保存最近截图记录，超限按 FIFO 自动淘汰旧记录与本地文件；支持按来源（区域/窗口/全屏/滚动）筛选，以及一键复制、保存、二次标注、贴图与删除。
+- **截图历史板**：自动保存最近截图记录，超限按 FIFO 自动淘汰旧记录与本地文件；支持按来源（区域/窗口/全屏/滚动）筛选，以及一键复制、保存、二次标注、贴图与删除。
+- **偏好设置中心**：
+  - **多动作全局快捷键自定义与即时重注册**：支持交互式快捷键录制、清除解绑、冲突检测与 OS 注册状态实时反馈，保存后无需重启即刻生效。
+  - **自定义路径与数据迁移**：支持自定义**默认图片保存目录**与**历史截图本地存储目录**（变更历史目录时自动完成已有截图与索引迁移）。
+  - **Windows 开机自启动**：写入当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`（无需管理员权限）。
+  - **实用行为调节**：支持配置默认导出格式（PNG / JPEG / BMP）与 JPEG 质量（50–100）、免弹窗快速保存、截图时自动隐藏主窗口、历史记录保留上限（10–200 张）、贴图默认不透明度（30–100%）以及滚动截图帧间隔（100–1000 ms）与最大帧数（5–100 帧）。
+- **性能与稳定性加固**：
+  - 将剪贴板、历史读写、窗口控制等 Tauri 命令全面异步化并通过 `spawn_blocking` 卸载至后台线程池，避免阻塞 WebView2 UI 主线程。
+  - 历史记录写入在锁外完成 PNG 压缩，历史板缩略图采用并发度受限的队列与低分辨率降采样，消除大量记录加载卡顿。
+  - 前后端模糊（Blur）算法采用 `O(1)` 滑动窗口求和；选区遮罩支持 `requestAnimationFrame` 节流、`pointercancel`/`blur` 状态恢复与关闭后内存释放。
+  - 滚动控制栏采用 `SWP_NOACTIVATE` 非抢焦展示与幂等停止机制，应用退出与关闭时确保后台滚动线程可靠 Join 回收。
 
 ## 技术栈
 
-- **桌面框架与后端**：Tauri v2、Rust、Windows Win32 API（GDI / DWM / WIC / Clipboard / HotKey）
+- **桌面框架与后端**：Tauri v2、Rust、Windows Win32 API（GDI / DWM / WIC / Clipboard / HotKey / Registry）
 - **前端界面**：Vue 3（`<script setup lang="ts">`）、TypeScript、Vite 6（多页打包：历史板 / 选区标注 / 贴图 / 滚动控制栏）、Vitest
 
 ## 目录结构
@@ -23,26 +39,28 @@
 ```text
 Sniplet/
 ├── frontend/                  # Vue 3 + TypeScript 前端工程
-│   ├── index.html             # 主窗口：截图历史板
+│   ├── index.html             # 主窗口：截图历史板与设置入口
 │   ├── overlay.html           # 截图选区与标注窗口
 │   ├── pin.html               # 无边框置顶贴图窗口
 │   ├── scroll.html            # 滚动长截图控制栏
 │   ├── src/
+│   │   ├── components/        # Vue 组件（含 SettingsPanel.vue 偏好设置面板）
 │   │   ├── entries/           # 四窗口入口脚本
 │   │   ├── views/             # Vue 3 页面组件 (HistoryView / OverlayView / PinView / ScrollView)
-│   │   ├── lib/               # Tauri IPC 桥接、标注状态机与光栅化、历史板模型
+│   │   ├── lib/               # Tauri IPC 桥接、标注状态机、历史板与设置模型
 │   │   └── types/             # TypeScript 共享类型定义
 │   ├── styles/app.css         # 全局样式
 │   └── tests/                 # Vitest 前端单元测试
 ├── src-tauri/                 # Tauri v2 + Rust 后端工程
 │   ├── src/
-│   │   ├── lifecycle.rs       # 单实例、系统托盘与全局快捷键生命周期
-│   │   ├── capture.rs         # 全屏/窗口/区域捕获、编解码与剪贴板
-│   │   ├── annotate.rs        # 标注光栅化引擎与撤销/重做栈
-│   │   ├── pin.rs             # 置顶贴图窗口管理
+│   │   ├── lifecycle.rs       # 单实例、系统托盘与多动作全局快捷键热更新生命周期
+│   │   ├── settings.rs        # SettingsStore 持久化、快捷键解析校验与开机自启动管理
+│   │   ├── capture.rs         # 全屏/窗口/区域捕获、WIC JPEG 质量编码、缩略图降采样与剪贴板
+│   │   ├── annotate.rs        # 标注光栅化引擎（O(1) 滑动窗口模糊）与撤销/重做栈
+│   │   ├── pin.rs             # 置顶贴图窗口管理（支持默认不透明度）
 │   │   ├── scroll.rs          # 滚动捕获与长图自动拼接
-│   │   ├── history.rs         # 50 条上限历史板持久化存储
-│   │   ├── commands.rs        # Tauri IPC 命令层
+│   │   ├── history.rs         # 历史板持久化存储（支持目录迁移与动态上限）
+│   │   ├── commands.rs        # 异步 Tauri IPC 命令层
 │   │   └── types.rs           # 共享数据结构与错误定义
 │   └── tests/                 # Rust 集成测试与回归测试
 └── scripts/
@@ -64,11 +82,14 @@ Sniplet/
 # 安装前端依赖
 pnpm --dir frontend install
 
-# 类型检查与生产构建（输出至 frontend/dist）
-pnpm --dir frontend build
+# TypeScript 类型检查
+pnpm --dir frontend typecheck
 
 # 运行前端单元测试（Vitest）
 pnpm --dir frontend test
+
+# 生产构建（输出至 frontend/dist）
+pnpm --dir frontend build
 ```
 
 ### Rust 后端测试与 Release 构建
@@ -91,22 +112,22 @@ powershell -ExecutionPolicy Bypass -File scripts/cargo-env.ps1 build --release -
 
 ### 一键打包 Windows 安装包（NSIS `.exe`）
 
-使用根目录 [package.bat](package.bat) 或 [scripts/package.ps1](scripts/package.ps1) 自动完成前端构建、Tauri v2 NSIS 安装包构建与冒烟检查，并将标准 Windows `.exe` 安装包（`Sniplet_0.1.0_x64-setup.exe`）直接输出至 `release\` 目录：
+使用根目录 [package.bat](package.bat) 或 [scripts/package.ps1](scripts/package.ps1) 自动完成前端构建、Tauri v2 NSIS 安装包构建与双项冒烟检查，并将标准 Windows `.exe` 安装包（`Sniplet_0.1.0_x64-setup.exe`）直接输出至 `D:\Project\Sniplet\release\` 目录：
 
 ```powershell
 # 方式一：直接在项目根目录双击或运行 package.bat（输出 release\Sniplet_0.1.0_x64-setup.exe）
 .\package.bat
 
-# 方式二：运行 PowerShell 打包脚本（可附带 -RunTests 在打包前跑全量测试）
+# 方式二：运行 PowerShell 打包脚本（-RunTests 会在打包前跑 typecheck + Vitest + cargo test）
 powershell -ExecutionPolicy Bypass -File scripts/package.ps1 -RunTests
 ```
 
 ### 冒烟验证命令
 
 ```powershell
-# 验证托盘创建与退出清理
-.\src-tauri\target\release\sniplet.exe --smoke-test-exit
+# 验证托盘创建、全局快捷键初始化与退出清理
+.\src-tauri\target\release\sniplet.exe --smoke-test-exit --report-file smoke-exit.json
 
 # 验证无边框置顶贴图窗口（topmost、移动、缩放、独立关闭）
-.\src-tauri\target\release\sniplet.exe --smoke-pin-test
+.\src-tauri\target\release\sniplet.exe --smoke-pin-test --report-file smoke-pin.json
 ```

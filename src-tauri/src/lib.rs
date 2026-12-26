@@ -5,19 +5,26 @@ pub mod history;
 pub mod lifecycle;
 pub mod pin;
 pub mod scroll;
+pub mod settings;
 pub mod types;
 
+pub use crate::types::{
+    ActionHotkeyStatus, AppSettings, HotkeyAction, ShortcutsConfig, UpdateSettingsResponse,
+};
+
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tauri::{Manager, RunEvent, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
 use crate::commands::AppState;
 use crate::lifecycle::{
-    create_tray_icon, AppLifecycleState, HotkeyManager, SingleInstanceGuard,
+    create_tray_icon_with_shortcuts, AppLifecycleState, HotkeyManager, SingleInstanceGuard,
     DEFAULT_SINGLE_INSTANCE_MUTEX,
 };
-use crate::types::{CaptureSourceKind, HotkeySpec, RectI32, RgbaImageData};
+use crate::settings::parse_shortcuts_bindings;
+use crate::types::{CaptureSourceKind, RectI32, RgbaImageData};
 
 fn write_atomic_report(path: &str, json: &str) -> std::io::Result<()> {
     let tmp = format!("{path}.tmp");
@@ -61,6 +68,7 @@ pub fn run() {
     let lifecycle_setup = Arc::clone(&lifecycle);
     let lifecycle_win = Arc::clone(&lifecycle);
     let lifecycle_run = Arc::clone(&lifecycle);
+    let state_setup = app_state.clone();
     let state_win = app_state.clone();
     let state_run = app_state.clone();
 
@@ -90,6 +98,7 @@ pub fn run() {
             commands::export_scroll_result,
             commands::list_history,
             commands::get_history_image_data_url,
+            commands::get_history_thumbnail_data_url,
             commands::copy_history_item,
             commands::save_history_item,
             commands::pin_history_item,
@@ -102,30 +111,74 @@ pub fn run() {
             commands::close_scroll_hud_cmd,
             commands::get_lifecycle_state,
             commands::exit_app,
+            commands::get_settings,
+            commands::update_settings,
+            commands::reset_settings,
+            commands::pick_directory,
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
             let lc_hotkey = Arc::clone(&lifecycle_setup);
             let handle_for_hotkey = app_handle.clone();
 
-            let hotkey_mgr = HotkeyManager::start(HotkeySpec::default(), move || {
-                if !lc_hotkey.is_shutting_down() {
-                    let h = handle_for_hotkey.clone();
-                    tauri::async_runtime::spawn_blocking(move || {
-                        let _ = commands::trigger_capture_and_open_overlay(
-                            &h,
-                            CaptureSourceKind::Region,
-                            None,
-                        );
-                    });
+            let initial_settings = state_setup.settings.get();
+            let bindings =
+                parse_shortcuts_bindings(&initial_settings.shortcuts).unwrap_or_default();
+
+            let (hotkey_mgr, _statuses) = HotkeyManager::start_multi(bindings, move |action| {
+                if lc_hotkey.is_shutting_down() {
+                    return;
                 }
-            });
+                let h = handle_for_hotkey.clone();
+                match action {
+                    HotkeyAction::CaptureRegion => {
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let _ = commands::trigger_capture_and_open_overlay(
+                                &h,
+                                CaptureSourceKind::Region,
+                                None,
+                            );
+                        });
+                    }
+                    HotkeyAction::CaptureFullscreen => {
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let _ = commands::trigger_capture_and_open_overlay(
+                                &h,
+                                CaptureSourceKind::Fullscreen,
+                                Some("annotate"),
+                            );
+                        });
+                    }
+                    HotkeyAction::CaptureScroll => {
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let _ = commands::trigger_capture_and_open_overlay(
+                                &h,
+                                CaptureSourceKind::Scroll,
+                                Some("scroll"),
+                            );
+                        });
+                    }
+                    HotkeyAction::OpenHistory => {
+                        if let Some(main_win) = h.get_webview_window("main") {
+                            let _ = main_win.unminimize();
+                            let _ = main_win.show();
+                            let _ = main_win.set_focus();
+                        }
+                    }
+                }
+            })
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+
             lifecycle_setup.set_hotkey_manager(hotkey_mgr);
 
             let lc_tray = Arc::clone(&lifecycle_setup);
-            let state_tray = app_state.clone();
-            create_tray_icon(&app_handle, &lifecycle_setup, move |handle, action| {
-                match action {
+            let state_tray = state_setup.clone();
+            let tray_handles = create_tray_icon_with_shortcuts(
+                &app_handle,
+                &lifecycle_setup,
+                &initial_settings.shortcuts.capture_region,
+                &initial_settings.shortcuts.open_history,
+                move |handle, action| match action {
                     "capture_region" => {
                         let h = handle.clone();
                         tauri::async_runtime::spawn_blocking(move || {
@@ -158,9 +211,18 @@ pub fn run() {
                     }
                     "open_history" => {
                         if let Some(main_win) = handle.get_webview_window("main") {
+                            let _ = main_win.unminimize();
                             let _ = main_win.show();
                             let _ = main_win.set_focus();
                         }
+                    }
+                    "open_settings" => {
+                        if let Some(main_win) = handle.get_webview_window("main") {
+                            let _ = main_win.unminimize();
+                            let _ = main_win.show();
+                            let _ = main_win.set_focus();
+                        }
+                        let _ = handle.emit_to("main", "sniplet://open-settings", ());
                     }
                     "exit_app" => {
                         let h = handle.clone();
@@ -173,8 +235,11 @@ pub fn run() {
                         });
                     }
                     _ => {}
-                }
-            })?;
+                },
+            )?;
+
+            *state_setup.tray_capture_item.lock() = Some(tray_handles.capture_region_item);
+            *state_setup.tray_history_item.lock() = Some(tray_handles.open_history_item);
 
             if smoke_test_exit {
                 let status = lifecycle_setup.status_dto();
@@ -222,15 +287,33 @@ pub fn run() {
         })
         .on_window_event(move |window, event| {
             let label = window.label().to_string();
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                if !lifecycle_win.is_shutting_down() {
-                    if label == "main" || label == "overlay" || label == "scroll" {
-                        api.prevent_close();
-                        let _ = window.hide();
-                    } else if let Some(pin_id) = label.strip_prefix("pin-") {
-                        state_win.pins.pins.lock().remove(pin_id);
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    if !lifecycle_win.is_shutting_down() {
+                        if label == "main" {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        } else if label == "overlay" {
+                            api.prevent_close();
+                            let _ = window.hide();
+                            *state_win.active_session.lock() = None;
+                        } else if label == "scroll" {
+                            api.prevent_close();
+                            state_win.scroll.stop_if_active();
+                            let _ = window.hide();
+                        } else if let Some(pin_id) = label.strip_prefix("pin-") {
+                            state_win.pins.pins.lock().remove(pin_id);
+                        }
                     }
                 }
+                WindowEvent::Destroyed => {
+                    if label == "overlay" {
+                        state_win.overlay_ready.store(false, Ordering::SeqCst);
+                    } else if label == "scroll" {
+                        state_win.scroll_hud_ready.store(false, Ordering::SeqCst);
+                    }
+                }
+                _ => {}
             }
         })
         .build(tauri::generate_context!())

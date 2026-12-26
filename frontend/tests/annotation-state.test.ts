@@ -214,4 +214,56 @@ describe('annotation-state', () => {
     expect(ctx.backing[(17 * 100 + 67) * 4]).toBe(tileR);
     expect(ctx.backing[0]).toBe(originalBacking[0]);
   });
+
+  it('blur uses O(1) sliding window across small, large, and huge radii without hanging', () => {
+    // 1. Small radius (r=1) on a 5x5 zeroed ROI with a single [255, 0, 0, 255] impulse at (2, 2)
+    const smallCtx = createMockCanvasContext(10, 10);
+    smallCtx.backing.fill(0);
+    for (let i = 3; i < smallCtx.backing.length; i += 4) {
+      smallCtx.backing[i] = 255;
+    }
+    const centerIdx = (4 * 10 + 4) * 4; // (4, 4) = center of ROI (2, 2, 5, 5)
+    smallCtx.backing[centerIdx] = 255;
+
+    renderAnnotations(smallCtx, null, [{ kind: 'blur', x: 2, y: 2, width: 5, height: 5, radius: 1 }]);
+
+    // Horizontal pass spreads 255 -> round(255/3)=85 across x=3..5; vertical pass averages 85/3 -> 28
+    expect(smallCtx.backing[centerIdx]).toBe(28);
+    expect(smallCtx.backing[(3 * 10 + 3) * 4]).toBe(28);
+    // Corner (2, 2) is outside radius 1 of (4, 4)
+    expect(smallCtx.backing[(2 * 10 + 2) * 4]).toBe(0);
+    // Pixels outside ROI remain untouched
+    expect(smallCtx.backing[0]).toBe(0);
+
+    // 2. Large & huge radii (exceeding ROI dimensions) remain fast and converge to uniform ROI mean
+    for (const radius of [25, 9999, 100000]) {
+      const ctx = createMockCanvasContext(64, 64);
+      const outsidePixelBefore = Array.from(ctx.backing.slice(0, 4));
+
+      const t0 = performance.now();
+      renderAnnotations(ctx, null, [{ kind: 'blur', x: 10, y: 12, width: 20, height: 16, radius }]);
+      const elapsedMs = performance.now() - t0;
+
+      expect(elapsedMs).toBeLessThan(500);
+
+      // When radius >= max(bw, bh), every pixel in the ROI averages the whole ROI to identical RGBA
+      const refIdx = (12 * 64 + 10) * 4;
+      const refRgba = Array.from(ctx.backing.slice(refIdx, refIdx + 4));
+      for (const ch of refRgba) {
+        expect(Number.isInteger(ch)).toBe(true);
+        expect(ch).toBeGreaterThanOrEqual(0);
+        expect(ch).toBeLessThanOrEqual(255);
+      }
+
+      for (let py = 12; py < 28; py++) {
+        for (let px = 10; px < 30; px++) {
+          const idx = (py * 64 + px) * 4;
+          expect(Array.from(ctx.backing.slice(idx, idx + 4))).toEqual(refRgba);
+        }
+      }
+
+      // Pixel outside ROI is untouched
+      expect(Array.from(ctx.backing.slice(0, 4))).toEqual(outsidePixelBefore);
+    }
+  });
 });

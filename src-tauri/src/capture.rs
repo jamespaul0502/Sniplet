@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     GlobalFree, GENERIC_READ, GENERIC_WRITE, HGLOBAL, HWND, RECT, RPC_E_CHANGED_MODE, S_FALSE,
     S_OK,
@@ -26,6 +26,7 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapPaletteTypeCustom,
     WICDecodeMetadataCacheOnDemand,
 };
+use windows::Win32::System::Com::StructuredStorage::PROPBAG2;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
@@ -38,6 +39,9 @@ use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5};
+use windows::Win32::System::Variant::{
+    VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_R4,
+};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -562,11 +566,13 @@ fn validate_rgba_image(img: &RgbaImageData) -> Result<(), SnipletError> {
 fn encode_png_to_writer<W: std::io::Write>(
     img: &RgbaImageData,
     writer: W,
+    compression: png::Compression,
 ) -> Result<(), SnipletError> {
     validate_rgba_image(img)?;
     let mut encoder = png::Encoder::new(writer, img.width, img.height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(compression);
     let mut png_writer = encoder
         .write_header()
         .map_err(|e| SnipletError::EncodeError(format!("PNG header error: {e}")))?;
@@ -574,6 +580,12 @@ fn encode_png_to_writer<W: std::io::Write>(
         .write_image_data(&img.pixels)
         .map_err(|e| SnipletError::EncodeError(format!("PNG write error: {e}")))?;
     Ok(())
+}
+
+pub fn encode_png_bytes(img: &RgbaImageData) -> Result<Vec<u8>, SnipletError> {
+    let mut png_bytes = Vec::new();
+    encode_png_to_writer(img, &mut png_bytes, png::Compression::Fast)?;
+    Ok(png_bytes)
 }
 
 fn encode_bmp_bytes(img: &RgbaImageData) -> Result<Vec<u8>, SnipletError> {
@@ -627,9 +639,25 @@ fn encode_bmp_bytes(img: &RgbaImageData) -> Result<Vec<u8>, SnipletError> {
     Ok(out)
 }
 
-fn save_jpeg_wic(img: &RgbaImageData, path: &Path) -> Result<(), SnipletError> {
+pub fn save_jpeg_wic(path: &Path, img: &RgbaImageData) -> Result<(), SnipletError> {
+    save_jpeg_wic_with_quality(path, img, 92)
+}
+
+pub fn save_jpeg_wic_with_quality(
+    path: &Path,
+    img: &RgbaImageData,
+    quality: u8,
+) -> Result<(), SnipletError> {
     validate_rgba_image(img)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
     let _com = ComGuard::init_apartment()?;
+
+    let clamped_quality = quality.clamp(50, 100);
+    let quality_f32 = (clamped_quality as f32) / 100.0;
 
     let path_str = path.to_str().ok_or_else(|| {
         SnipletError::InvalidArgument("JPEG output path contains invalid UTF-8".into())
@@ -689,6 +717,30 @@ fn save_jpeg_wic(img: &RgbaImageData, path: &Path) -> Result<(), SnipletError> {
             SnipletError::EncodeError("WIC CreateNewFrame returned null frame".into())
         })?;
 
+        if let Some(ref bag) = prop_bag {
+            let mut prop_name: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+            let prop = PROPBAG2 {
+                pstrName: PWSTR(prop_name.as_mut_ptr()),
+                ..Default::default()
+            };
+            let var = VARIANT {
+                Anonymous: VARIANT_0 {
+                    Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
+                        vt: VT_R4,
+                        wReserved1: 0,
+                        wReserved2: 0,
+                        wReserved3: 0,
+                        Anonymous: VARIANT_0_0_0 {
+                            fltVal: quality_f32,
+                        },
+                    }),
+                },
+            };
+            bag.Write(1, &prop, &var).map_err(|e| {
+                SnipletError::EncodeError(format!("WIC ImageQuality Write failed: {e}"))
+            })?;
+        }
+
         frame
             .Initialize(prop_bag.as_ref())
             .map_err(|e| SnipletError::EncodeError(format!("WIC frame Initialize failed: {e}")))?;
@@ -734,14 +786,14 @@ pub fn save_image(img: &RgbaImageData, path: &Path, fmt: ImageFormat) -> Result<
         ImageFormat::Png => {
             let file = File::create(path)?;
             let mut writer = BufWriter::new(file);
-            encode_png_to_writer(img, &mut writer)
+            encode_png_to_writer(img, &mut writer, png::Compression::Fast)
         }
         ImageFormat::Bmp => {
             let bmp = encode_bmp_bytes(img)?;
             std::fs::write(path, bmp)?;
             Ok(())
         }
-        ImageFormat::Jpeg => save_jpeg_wic(img, path),
+        ImageFormat::Jpeg => save_jpeg_wic(path, img),
     }
 }
 
@@ -1123,11 +1175,76 @@ pub fn load_image(path: &Path) -> Result<RgbaImageData, SnipletError> {
     }
 }
 
-pub fn encode_png_data_url(img: &RgbaImageData) -> Result<String, SnipletError> {
-    let mut png_bytes = Vec::new();
-    encode_png_to_writer(img, &mut png_bytes)?;
+pub fn encode_png_data_url_fast(img: &RgbaImageData) -> Result<String, SnipletError> {
+    let png_bytes = encode_png_bytes(img)?;
     let b64 = BASE64_STANDARD.encode(&png_bytes);
     Ok(format!("data:image/png;base64,{b64}"))
+}
+
+pub fn encode_png_data_url(img: &RgbaImageData) -> Result<String, SnipletError> {
+    encode_png_data_url_fast(img)
+}
+
+pub fn downsample_rgba_fit(img: &RgbaImageData, max_width: u32, max_height: u32) -> RgbaImageData {
+    if img.width == 0 || img.height == 0 || max_width == 0 || max_height == 0 {
+        return img.clone();
+    }
+    let expected = (img.width as usize)
+        .saturating_mul(img.height as usize)
+        .saturating_mul(4);
+    if img.pixels.len() != expected {
+        return img.clone();
+    }
+    if img.width <= max_width && img.height <= max_height {
+        return img.clone();
+    }
+
+    let scale = (max_width as f64 / img.width as f64).min(max_height as f64 / img.height as f64);
+    let dst_w = ((img.width as f64 * scale).round() as u32).clamp(1, max_width);
+    let dst_h = ((img.height as f64 * scale).round() as u32).clamp(1, max_height);
+
+    let src_w = img.width as usize;
+    let src_h = img.height as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut out = vec![0u8; dw * dh * 4];
+
+    for dy in 0..dh {
+        let sy0 = dy * src_h / dh;
+        let sy1 = ((dy + 1) * src_h / dh).max(sy0 + 1).min(src_h);
+        for dx in 0..dw {
+            let sx0 = dx * src_w / dw;
+            let sx1 = ((dx + 1) * src_w / dw).max(sx0 + 1).min(src_w);
+            let mut sum_r = 0u64;
+            let mut sum_g = 0u64;
+            let mut sum_b = 0u64;
+            let mut sum_a = 0u64;
+            let mut count = 0u64;
+            for sy in sy0..sy1 {
+                let row = sy * src_w;
+                for sx in sx0..sx1 {
+                    let idx = (row + sx) * 4;
+                    sum_r += img.pixels[idx] as u64;
+                    sum_g += img.pixels[idx + 1] as u64;
+                    sum_b += img.pixels[idx + 2] as u64;
+                    sum_a += img.pixels[idx + 3] as u64;
+                    count += 1;
+                }
+            }
+            let dst_idx = (dy * dw + dx) * 4;
+            let half = count / 2;
+            out[dst_idx] = ((sum_r + half) / count) as u8;
+            out[dst_idx + 1] = ((sum_g + half) / count) as u8;
+            out[dst_idx + 2] = ((sum_b + half) / count) as u8;
+            out[dst_idx + 3] = ((sum_a + half) / count) as u8;
+        }
+    }
+
+    RgbaImageData {
+        width: dst_w,
+        height: dst_h,
+        pixels: out,
+    }
 }
 
 struct ClipboardOwnerWindowGuard(Option<HWND>);
@@ -1664,5 +1781,34 @@ mod tests {
         .is_err());
 
         let _wins = enumerate_windows(Some(std::process::id()));
+    }
+
+    #[test]
+    fn downsample_rgba_fit_preserves_aspect_and_clones_when_smaller() {
+        let small = sample_rgba(120, 80);
+        let unchanged = downsample_rgba_fit(&small, 480, 320);
+        assert_eq!(unchanged, small);
+
+        let large = sample_rgba(1920, 1080);
+        let fitted = downsample_rgba_fit(&large, 480, 320);
+        assert!(fitted.width <= 480 && fitted.height <= 320);
+        assert_eq!(fitted.width, 480);
+        assert_eq!(fitted.height, 270);
+        assert_eq!(fitted.pixels.len(), 480 * 270 * 4);
+    }
+
+    #[test]
+    fn jpeg_quality_writes_valid_smaller_files_at_lower_quality() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = sample_rgba(160, 120);
+        let high_path = dir.path().join("q100.jpg");
+        let low_path = dir.path().join("q50.jpg");
+        save_jpeg_wic_with_quality(&high_path, &img, 100).unwrap();
+        save_jpeg_wic_with_quality(&low_path, &img, 50).unwrap();
+        let high_len = std::fs::metadata(&high_path).unwrap().len();
+        let low_len = std::fs::metadata(&low_path).unwrap().len();
+        assert!(high_len > low_len, "q100 ({high_len}) should exceed q50 ({low_len})");
+        let loaded = load_image(&low_path).unwrap();
+        assert_eq!((loaded.width, loaded.height), (160, 120));
     }
 }

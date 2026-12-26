@@ -10,10 +10,37 @@ import {
 } from '../lib/tauri-bridge';
 import type { TauriErrorLike } from '../types/sniplet';
 
-const pinId = new URLSearchParams(window.location.search).get('id');
+const queryParams = new URLSearchParams(window.location.search);
+const pinId = queryParams.get('id');
+const rawOpacity = Number(queryParams.get('opacity'));
 const imageSrc = ref('');
-const opacityPercent = ref(100);
+const opacityPercent = ref(
+  Number.isFinite(rawOpacity) && rawOpacity >= 30 && rawOpacity <= 100
+    ? Math.round(rawOpacity)
+    : 100,
+);
+const toastMessage = ref('');
+const toastVisible = ref(false);
 let aspectRatio = 1;
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+let resizeInFlight = false;
+let pendingResize: { width: number; height: number } | null = null;
+let latestTargetWidth = 0;
+let latestTargetHeight = 0;
+
+function showToast(msg: string) {
+  toastMessage.value = msg;
+  toastVisible.value = true;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastVisible.value = false;
+  }, 1800);
+}
+
+function formatError(err: unknown): string {
+  const te = err as TauriErrorLike | undefined;
+  return te?.message || String(err);
+}
 
 const imageOpacity = computed(() => Math.max(0.3, Math.min(1, opacityPercent.value / 100)));
 
@@ -49,20 +76,44 @@ async function onResizePointerDown(e: PointerEvent) {
   }
 }
 
-async function onWheel(e: WheelEvent) {
+async function flushResizeQueue() {
+  if (resizeInFlight || !pinId) return;
+  resizeInFlight = true;
+  try {
+    while (pendingResize) {
+      const next = pendingResize;
+      pendingResize = null;
+      await resizePinWindow(pinId, next.width, next.height);
+    }
+  } catch (err) {
+    console.error('Wheel resize failed:', err);
+  } finally {
+    resizeInFlight = false;
+  }
+}
+
+function onWheel(e: WheelEvent) {
   if (!pinId) return;
   e.preventDefault();
   const scale = e.deltaY < 0 ? 1.1 : 0.9;
   const dpr = window.devicePixelRatio || 1;
-  const curW = Math.round(window.innerWidth * dpr);
-  const curH = Math.round(window.innerHeight * dpr);
-  const nextW = Math.max(80, Math.min(2800, Math.round(curW * scale)));
-  const nextH = Math.max(60, Math.round(nextW / (aspectRatio || curW / Math.max(1, curH))));
-  try {
-    await resizePinWindow(pinId, nextW, nextH);
-  } catch (err) {
-    console.error('Wheel resize failed:', err);
-  }
+  const baseW =
+    pendingResize?.width ??
+    (resizeInFlight && latestTargetWidth > 0
+      ? latestTargetWidth
+      : Math.round(window.innerWidth * dpr));
+  const baseH =
+    pendingResize?.height ??
+    (resizeInFlight && latestTargetHeight > 0
+      ? latestTargetHeight
+      : Math.round(window.innerHeight * dpr));
+  const nextW = Math.max(80, Math.min(2800, Math.round(baseW * scale)));
+  const ratio = aspectRatio > 0 ? aspectRatio : baseW / Math.max(1, baseH);
+  const nextH = Math.max(60, Math.round(nextW / ratio));
+  latestTargetWidth = nextW;
+  latestTargetHeight = nextH;
+  pendingResize = { width: nextW, height: nextH };
+  void flushResizeQueue();
 }
 
 async function handleCopy(e: MouseEvent) {
@@ -70,8 +121,9 @@ async function handleCopy(e: MouseEvent) {
   if (!pinId) return;
   try {
     await copyPinImage(pinId);
+    showToast('已复制贴图');
   } catch (err) {
-    console.error('Copy pin failed:', err);
+    showToast(`复制失败: ${formatError(err)}`);
   }
 }
 
@@ -79,11 +131,14 @@ async function handleSave(e: MouseEvent) {
   e.stopPropagation();
   if (!pinId) return;
   try {
-    await savePinImage(pinId, null, 'png');
+    const saved = await savePinImage(pinId, null, null);
+    if (saved) {
+      showToast('已保存贴图');
+    }
   } catch (err) {
     const te = err as TauriErrorLike | undefined;
     if (te?.code !== 'cancelled') {
-      console.error('Save pin failed:', err);
+      showToast(`保存失败: ${formatError(err)}`);
     }
   }
 }
@@ -126,6 +181,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('wheel', onWheel);
   window.removeEventListener('keydown', onKeydown);
+  if (toastTimer) clearTimeout(toastTimer);
 });
 </script>
 
@@ -169,5 +225,8 @@ onBeforeUnmount(() => {
       title="拖拽缩放"
       @pointerdown="onResizePointerDown"
     />
+    <div id="pin-toast" class="pin-toast" :class="{ visible: toastVisible }" role="status">
+      {{ toastMessage }}
+    </div>
   </div>
 </template>

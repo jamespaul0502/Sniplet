@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import SettingsPanel from '../components/SettingsPanel.vue';
 import {
   copyHistoryItem,
   deleteHistoryItem,
   exitApp,
-  getHistoryImageDataUrl,
+  getHistoryThumbnailDataUrl,
   getLifecycleState,
+  getSettings,
+  listenEvent,
   listHistory,
   openHistoryForAnnotation,
   openScrollCaptureMode,
@@ -14,13 +17,15 @@ import {
   triggerFullscreenCapture,
   triggerRegionCapture,
 } from '../lib/tauri-bridge';
-import {
-  HistoryBoardModel,
-  MAX_HISTORY_ITEMS,
-  formatSourceLabel,
-  formatTimestamp,
-} from '../lib/history-model';
-import type { HistoryEntry, HistorySource, LifecycleStatus, TauriErrorLike } from '../types/sniplet';
+import { formatSourceLabel, formatTimestamp } from '../lib/history-model';
+import type {
+  AppSettings,
+  HistoryEntry,
+  HistorySource,
+  LifecycleStatus,
+  TauriErrorLike,
+  UpdateSettingsResponse,
+} from '../types/sniplet';
 
 const FILTER_TABS: Array<{ source: HistorySource; label: string }> = [
   { source: 'all', label: '全部' },
@@ -30,22 +35,32 @@ const FILTER_TABS: Array<{ source: HistorySource; label: string }> = [
   { source: 'scroll', label: '滚动' },
 ];
 
-const model = new HistoryBoardModel();
 const entries = ref<HistoryEntry[]>([]);
 const activeSource = ref<HistorySource>('all');
 const thumbMap = reactive<Record<string, string>>({});
 const lifecycle = ref<LifecycleStatus | null>(null);
+const settingsOpen = ref(false);
+const activeRegionShortcut = ref('F1');
+const historyMaxItems = ref(50);
 const toastMessage = ref('');
 const toastVisible = ref(false);
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
+let isRefreshing = false;
+let lastRefreshAt = 0;
+let thumbGeneration = 0;
+let unlistenOpenSettings: (() => void) | null = null;
+let unlistenSettingsUpdated: (() => void) | null = null;
 
 const filteredEntries = computed(() => {
-  model.setEntries(entries.value);
-  model.filterBySource(activeSource.value);
-  return model.filteredEntries();
+  if (!activeSource.value || activeSource.value === 'all') {
+    return entries.value;
+  }
+  return entries.value.filter((item) => item.source === activeSource.value);
 });
 
 const totalCount = computed(() => entries.value.length);
+
+const shortcutDisplayText = computed(() => activeRegionShortcut.value || '未绑定');
 
 const trayStatusText = computed(() => {
   if (!lifecycle.value) return '托盘检测中...';
@@ -59,16 +74,21 @@ const trayStatusClass = computed(() => {
 
 const hotkeyStatusText = computed(() => {
   if (!lifecycle.value) return '快捷键检测中...';
+  const shortcut = activeRegionShortcut.value;
+  if (!shortcut) {
+    return '快捷键未绑定';
+  }
   if (lifecycle.value.hotkey_registered) {
     return lifecycle.value.hotkey_error
       ? '快捷键(备选)已注册'
-      : '快捷键 Ctrl+Shift+A 已注册';
+      : `快捷键 ${shortcut} 已注册`;
   }
-  return '快捷键未注册';
+  return `快捷键 ${shortcut} 未注册`;
 });
 
 const hotkeyStatusClass = computed(() => {
   if (!lifecycle.value) return 'pill';
+  if (!activeRegionShortcut.value) return 'pill';
   return `pill ${lifecycle.value.hotkey_registered ? 'ok' : 'warn'}`;
 });
 
@@ -86,32 +106,82 @@ function showToast(msg: string) {
   }, 2200);
 }
 
-function loadThumbnails(list: HistoryEntry[]) {
+async function loadThumbnails(list: HistoryEntry[]) {
+  const gen = ++thumbGeneration;
   const activeIds = new Set(list.map((e) => e.id));
   for (const cachedId of Object.keys(thumbMap)) {
     if (!activeIds.has(cachedId)) {
       delete thumbMap[cachedId];
     }
   }
-  for (const entry of list) {
-    if (!thumbMap[entry.id]) {
-      getHistoryImageDataUrl(entry.id)
-        .then((url) => {
+
+  const queue = list.filter((entry) => !thumbMap[entry.id]);
+  if (queue.length === 0) return;
+
+  const concurrency = Math.min(4, queue.length);
+  let cursor = 0;
+
+  async function worker() {
+    while (cursor < queue.length) {
+      if (gen !== thumbGeneration) return;
+      const idx = cursor++;
+      const entry = queue[idx];
+      if (!entry) return;
+      try {
+        const url = await getHistoryThumbnailDataUrl(entry.id, 480, 320);
+        if (gen === thumbGeneration) {
           thumbMap[entry.id] = url;
-        })
-        .catch(() => {});
+        }
+      } catch {
+        // Ignore single thumbnail load failure
+      }
     }
+  }
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+}
+
+async function refreshHistory(force = false) {
+  const now = Date.now();
+  if (isRefreshing) return;
+  if (!force && now - lastRefreshAt < 500) return;
+  isRefreshing = true;
+  try {
+    const list = await listHistory();
+    lastRefreshAt = Date.now();
+    entries.value = Array.isArray(list) ? list : [];
+    void loadThumbnails(entries.value);
+  } catch (err) {
+    showToast(`加载历史失败: ${formatError(err)}`);
+  } finally {
+    isRefreshing = false;
   }
 }
 
-async function refreshHistory() {
-  try {
-    const list = await listHistory();
-    entries.value = model.setEntries(list);
-    loadThumbnails(entries.value);
-  } catch (err) {
-    showToast(`加载历史失败: ${formatError(err)}`);
+function applySettingsSnapshot(settings: AppSettings) {
+  activeRegionShortcut.value = settings.shortcuts?.capture_region?.trim() || '';
+  if (typeof settings.history_max_items === 'number' && settings.history_max_items >= 10) {
+    historyMaxItems.value = settings.history_max_items;
   }
+}
+
+async function refreshSettings() {
+  try {
+    const settings = await getSettings();
+    applySettingsSnapshot(settings);
+  } catch {
+    // Running outside Tauri host
+  }
+}
+
+function onSettingsSaved(resp: UpdateSettingsResponse) {
+  applySettingsSnapshot(resp.settings);
+  void refreshLifecycle();
+  void refreshHistory(true);
+}
+
+function onWindowFocus() {
+  void refreshHistory(false);
 }
 
 async function refreshLifecycle() {
@@ -165,7 +235,7 @@ async function handleCopyItem(id: string) {
 
 async function handleSaveItem(id: string) {
   try {
-    const savedPath = await saveHistoryItem(id, null, 'png');
+    const savedPath = await saveHistoryItem(id, null, null);
     if (savedPath) {
       showToast(`已保存: ${savedPath}`);
     }
@@ -198,22 +268,45 @@ async function handleDeleteItem(id: string) {
   try {
     await deleteHistoryItem(id);
     delete thumbMap[id];
-    entries.value = model.removeById(id);
+    entries.value = entries.value.filter((item) => item.id !== id);
     showToast('已删除记录');
   } catch (err) {
     showToast(`删除失败: ${formatError(err)}`);
   }
 }
 
-onMounted(() => {
-  window.addEventListener('focus', refreshHistory);
-  refreshLifecycle();
-  refreshHistory();
+onMounted(async () => {
+  window.addEventListener('focus', onWindowFocus);
+  try {
+    unlistenOpenSettings = await listenEvent<void>('sniplet://open-settings', () => {
+      settingsOpen.value = true;
+    });
+    unlistenSettingsUpdated = await listenEvent<AppSettings>('sniplet://settings-updated', (updated) => {
+      if (updated) {
+        applySettingsSnapshot(updated);
+      }
+      void refreshLifecycle();
+      void refreshHistory(true);
+    });
+  } catch {
+    // Running outside Tauri host
+  }
+  void refreshSettings();
+  void refreshLifecycle();
+  void refreshHistory(true);
 });
 
 onBeforeUnmount(() => {
-  window.removeEventListener('focus', refreshHistory);
+  window.removeEventListener('focus', onWindowFocus);
   if (toastTimer) clearTimeout(toastTimer);
+  if (unlistenOpenSettings) {
+    unlistenOpenSettings();
+    unlistenOpenSettings = null;
+  }
+  if (unlistenSettingsUpdated) {
+    unlistenSettingsUpdated();
+    unlistenSettingsUpdated = null;
+  }
 });
 </script>
 
@@ -224,7 +317,7 @@ onBeforeUnmount(() => {
         <div class="brand-mark">S</div>
         <div>
           <div class="brand-title">Sniplet 截图</div>
-          <div class="brand-sub">快捷键 Ctrl+Shift+A · 托盘常驻 · 最多保留 {{ MAX_HISTORY_ITEMS }} 条历史</div>
+          <div class="brand-sub">快捷键 {{ shortcutDisplayText }} · 托盘常驻 · 最多保留 {{ historyMaxItems }} 条历史</div>
         </div>
       </div>
       <div class="action-bar">
@@ -237,8 +330,11 @@ onBeforeUnmount(() => {
         <button id="btn-capture-scroll" class="btn" type="button" @click="handleScrollCapture">
           滚动长截图
         </button>
-        <button id="btn-refresh-history" class="btn" type="button" @click="refreshHistory">
+        <button id="btn-refresh-history" class="btn" type="button" @click="refreshHistory(true)">
           刷新
+        </button>
+        <button id="btn-open-settings" class="btn" type="button" @click="settingsOpen = true">
+          设置
         </button>
         <button id="btn-exit-app" class="btn btn-danger" type="button" @click="handleExit">
           退出应用
@@ -261,7 +357,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <div class="status-pills">
-        <span id="history-count-pill" class="pill">{{ totalCount }} / {{ MAX_HISTORY_ITEMS }}</span>
+        <span id="history-count-pill" class="pill">{{ totalCount }} / {{ historyMaxItems }}</span>
         <span id="tray-status-pill" :class="trayStatusClass">{{ trayStatusText }}</span>
         <span id="hotkey-status-pill" :class="hotkeyStatusClass">{{ hotkeyStatusText }}</span>
       </div>
@@ -309,10 +405,16 @@ onBeforeUnmount(() => {
 
       <div id="history-empty" class="empty-state" :class="{ hidden: filteredEntries.length > 0 }">
         <div>暂无截图记录</div>
-        <div class="brand-sub">按 Ctrl+Shift+A 或点击上方按钮开始截图，完成复制、保存或贴图后将自动保存至此。</div>
+        <div class="brand-sub">按 {{ shortcutDisplayText }} 或点击上方按钮开始截图，完成复制、保存或贴图后将自动保存至此。</div>
       </div>
     </main>
   </div>
+
+  <SettingsPanel
+    :open="settingsOpen"
+    @close="settingsOpen = false"
+    @saved="onSettingsSaved"
+  />
 
   <div id="toast" class="toast" :class="{ visible: toastVisible }" role="status" aria-live="polite">
     {{ toastMessage }}

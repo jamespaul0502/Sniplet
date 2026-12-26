@@ -816,64 +816,121 @@ fn draw_blur(
     }
 
     let max_r = img_w.max(img_h).max(1);
-    let r = radius.clamp(1, max_r) as i64;
+    let r = radius.clamp(1, max_r) as usize;
     let bw = (cx1 - cx0) as usize;
     let bh = (cy1 - cy0) as usize;
     let stride = img_w as usize;
+    let cx0_u = cx0 as usize;
+    let eff_rx = r.min(bw - 1);
+    let eff_ry = r.min(bh - 1);
 
     let mut horiz = vec![0u8; bw * bh * 4];
 
-    // Pass 1: horizontal box blur
+    // Pass 1: O(bw * bh) separable sliding-window horizontal box blur
     for ly in 0..bh {
-        let py = (cy0 + ly as i32) as usize;
-        for lx in 0..bw {
-            let sx0 = (lx as i64 - r).max(0) as usize;
-            let sx1 = (lx as i64 + r).min(bw as i64 - 1) as usize;
-            let mut sum_r = 0u32;
-            let mut sum_g = 0u32;
-            let mut sum_b = 0u32;
-            let mut sum_a = 0u32;
-            let count = (sx1 - sx0 + 1) as u32;
-            for sx in sx0..=sx1 {
-                let px = cx0 as usize + sx;
-                let idx = (py * stride + px) * 4;
-                sum_r += pixels[idx] as u32;
-                sum_g += pixels[idx + 1] as u32;
-                sum_b += pixels[idx + 2] as u32;
-                sum_a += pixels[idx + 3] as u32;
+        let py = (cy0 as usize) + ly;
+        let row_base = py * stride + cx0_u;
+        let mut sum_r = 0u64;
+        let mut sum_g = 0u64;
+        let mut sum_b = 0u64;
+        let mut sum_a = 0u64;
+        for sx in 0..=eff_rx {
+            let idx = (row_base + sx) * 4;
+            sum_r += pixels[idx] as u64;
+            sum_g += pixels[idx + 1] as u64;
+            sum_b += pixels[idx + 2] as u64;
+            sum_a += pixels[idx + 3] as u64;
+        }
+        let mut count = (eff_rx + 1) as u64;
+
+        let h0 = (ly * bw) * 4;
+        let half = count / 2;
+        horiz[h0] = ((sum_r + half) / count) as u8;
+        horiz[h0 + 1] = ((sum_g + half) / count) as u8;
+        horiz[h0 + 2] = ((sum_b + half) / count) as u8;
+        horiz[h0 + 3] = ((sum_a + half) / count) as u8;
+
+        for lx in 1..bw {
+            if let Some(add_x) = lx.checked_add(eff_rx) {
+                if add_x < bw {
+                    let idx = (row_base + add_x) * 4;
+                    sum_r += pixels[idx] as u64;
+                    sum_g += pixels[idx + 1] as u64;
+                    sum_b += pixels[idx + 2] as u64;
+                    sum_a += pixels[idx + 3] as u64;
+                    count += 1;
+                }
+            }
+            if lx > eff_rx {
+                let sub_x = lx - eff_rx - 1;
+                let idx = (row_base + sub_x) * 4;
+                sum_r -= pixels[idx] as u64;
+                sum_g -= pixels[idx + 1] as u64;
+                sum_b -= pixels[idx + 2] as u64;
+                sum_a -= pixels[idx + 3] as u64;
+                count -= 1;
             }
             let h_idx = (ly * bw + lx) * 4;
-            horiz[h_idx] = ((sum_r + count / 2) / count) as u8;
-            horiz[h_idx + 1] = ((sum_g + count / 2) / count) as u8;
-            horiz[h_idx + 2] = ((sum_b + count / 2) / count) as u8;
-            horiz[h_idx + 3] = ((sum_a + count / 2) / count) as u8;
+            let half = count / 2;
+            horiz[h_idx] = ((sum_r + half) / count) as u8;
+            horiz[h_idx + 1] = ((sum_g + half) / count) as u8;
+            horiz[h_idx + 2] = ((sum_b + half) / count) as u8;
+            horiz[h_idx + 3] = ((sum_a + half) / count) as u8;
         }
     }
 
-    // Pass 2: vertical box blur
-    for ly in 0..bh {
-        let sy0 = (ly as i64 - r).max(0) as usize;
-        let sy1 = (ly as i64 + r).min(bh as i64 - 1) as usize;
-        let count = (sy1 - sy0 + 1) as u32;
-        let py = (cy0 + ly as i32) as usize;
+    // Pass 2: O(bw * bh) separable sliding-window vertical box blur
+    let mut col_sums = vec![[0u64; 4]; bw];
+    for sy in 0..=eff_ry {
+        let h_row = sy * bw;
         for lx in 0..bw {
-            let mut sum_r = 0u32;
-            let mut sum_g = 0u32;
-            let mut sum_b = 0u32;
-            let mut sum_a = 0u32;
-            for sy in sy0..=sy1 {
-                let h_idx = (sy * bw + lx) * 4;
-                sum_r += horiz[h_idx] as u32;
-                sum_g += horiz[h_idx + 1] as u32;
-                sum_b += horiz[h_idx + 2] as u32;
-                sum_a += horiz[h_idx + 3] as u32;
+            let h_idx = (h_row + lx) * 4;
+            col_sums[lx][0] += horiz[h_idx] as u64;
+            col_sums[lx][1] += horiz[h_idx + 1] as u64;
+            col_sums[lx][2] += horiz[h_idx + 2] as u64;
+            col_sums[lx][3] += horiz[h_idx + 3] as u64;
+        }
+    }
+    let mut count = (eff_ry + 1) as u64;
+
+    for ly in 0..bh {
+        if ly > 0 {
+            if let Some(add_y) = ly.checked_add(eff_ry) {
+                if add_y < bh {
+                    let h_row = add_y * bw;
+                    for lx in 0..bw {
+                        let h_idx = (h_row + lx) * 4;
+                        col_sums[lx][0] += horiz[h_idx] as u64;
+                        col_sums[lx][1] += horiz[h_idx + 1] as u64;
+                        col_sums[lx][2] += horiz[h_idx + 2] as u64;
+                        col_sums[lx][3] += horiz[h_idx + 3] as u64;
+                    }
+                    count += 1;
+                }
             }
-            let px = cx0 as usize + lx;
-            let dst_idx = (py * stride + px) * 4;
-            pixels[dst_idx] = ((sum_r + count / 2) / count) as u8;
-            pixels[dst_idx + 1] = ((sum_g + count / 2) / count) as u8;
-            pixels[dst_idx + 2] = ((sum_b + count / 2) / count) as u8;
-            pixels[dst_idx + 3] = ((sum_a + count / 2) / count) as u8;
+            if ly > eff_ry {
+                let sub_y = ly - eff_ry - 1;
+                let h_row = sub_y * bw;
+                for lx in 0..bw {
+                    let h_idx = (h_row + lx) * 4;
+                    col_sums[lx][0] -= horiz[h_idx] as u64;
+                    col_sums[lx][1] -= horiz[h_idx + 1] as u64;
+                    col_sums[lx][2] -= horiz[h_idx + 2] as u64;
+                    col_sums[lx][3] -= horiz[h_idx + 3] as u64;
+                }
+                count -= 1;
+            }
+        }
+
+        let py = (cy0 as usize) + ly;
+        let dst_row_base = py * stride + cx0_u;
+        let half = count / 2;
+        for lx in 0..bw {
+            let dst_idx = (dst_row_base + lx) * 4;
+            pixels[dst_idx] = ((col_sums[lx][0] + half) / count) as u8;
+            pixels[dst_idx + 1] = ((col_sums[lx][1] + half) / count) as u8;
+            pixels[dst_idx + 2] = ((col_sums[lx][2] + half) / count) as u8;
+            pixels[dst_idx + 3] = ((col_sums[lx][3] + half) / count) as u8;
         }
     }
 }
@@ -1217,5 +1274,77 @@ mod tests {
             font_size: 12,
         });
         assert!(!stack.can_redo());
+    }
+
+    #[test]
+    fn blur_sliding_window_matches_exact_box_average_and_handles_u32_max() {
+        let mut base = solid_image(24, 18, [0, 0, 0, 255]);
+        for y in 0..18u32 {
+            for x in 0..24u32 {
+                let i = ((y * 24 + x) * 4) as usize;
+                base.pixels[i] = ((x * 19 + y * 31) % 256) as u8;
+                base.pixels[i + 1] = ((x * 7 + y * 53) % 256) as u8;
+                base.pixels[i + 2] = ((x * 41 + y * 11) % 256) as u8;
+                base.pixels[i + 3] = 255;
+            }
+        }
+
+        // Small radius & rectangular region check against reference naive 2-pass box blur
+        for radius in [1u32, 3, 12, u32::MAX] {
+            let out = rasterize(
+                &base,
+                &[AnnotationOp::Blur {
+                    x: 3,
+                    y: 2,
+                    width: 15,
+                    height: 11,
+                    radius,
+                }],
+            );
+            // Reference naive computation for [3..18, 2..13]
+            let bw = 15usize;
+            let bh = 11usize;
+            let r = radius.clamp(1, 24) as i64;
+            let mut horiz = vec![0u8; bw * bh * 4];
+            for ly in 0..bh {
+                for lx in 0..bw {
+                    let sx0 = (lx as i64 - r).max(0) as usize;
+                    let sx1 = (lx as i64 + r).min(bw as i64 - 1) as usize;
+                    let cnt = (sx1 - sx0 + 1) as u64;
+                    let mut sums = [0u64; 4];
+                    for sx in sx0..=sx1 {
+                        let idx = ((2 + ly) * 24 + (3 + sx)) * 4;
+                        for c in 0..4 {
+                            sums[c] += base.pixels[idx + c] as u64;
+                        }
+                    }
+                    for c in 0..4 {
+                        horiz[(ly * bw + lx) * 4 + c] = ((sums[c] + cnt / 2) / cnt) as u8;
+                    }
+                }
+            }
+            for ly in 0..bh {
+                let sy0 = (ly as i64 - r).max(0) as usize;
+                let sy1 = (ly as i64 + r).min(bh as i64 - 1) as usize;
+                let cnt = (sy1 - sy0 + 1) as u64;
+                for lx in 0..bw {
+                    let mut sums = [0u64; 4];
+                    for sy in sy0..=sy1 {
+                        let idx = (sy * bw + lx) * 4;
+                        for c in 0..4 {
+                            sums[c] += horiz[idx + c] as u64;
+                        }
+                    }
+                    let dst = ((2 + ly) * 24 + (3 + lx)) * 4;
+                    for c in 0..4 {
+                        assert_eq!(
+                            out.pixels[dst + c],
+                            ((sums[c] + cnt / 2) / cnt) as u8,
+                            "mismatch at ({lx},{ly}) channel {c} radius={radius}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

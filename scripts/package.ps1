@@ -5,9 +5,9 @@
 .DESCRIPTION
     Steps:
       1. Install frontend dependencies if missing (including @tauri-apps/cli)
-      2. Optionally run frontend Vitest and Rust cargo tests (-RunTests)
+      2. Optionally run frontend typecheck, Vitest, and Rust cargo tests (-RunTests)
       3. Load MSVC build environment and run `tauri build --bundles nsis`
-      4. Optionally run binary smoke check (--smoke-test-exit)
+      4. Optionally run binary smoke checks (--smoke-test-exit & --smoke-pin-test)
       5. Copy the generated NSIS .exe installer directly to release\
 
 .EXAMPLE
@@ -67,6 +67,12 @@ if (-not (Test-Path $tauriBin)) {
 
 # 2. Optional test suite
 if ($RunTests) {
+    Write-Step "Running frontend typecheck (vue-tsc)"
+    & pnpm --dir $frontendDir typecheck
+    if ($LASTEXITCODE -ne 0) {
+        throw "Frontend typecheck failed (exit code $LASTEXITCODE)"
+    }
+
     Write-Step "Running frontend unit tests (Vitest)"
     & pnpm --dir $frontendDir test
     if ($LASTEXITCODE -ne 0) {
@@ -123,10 +129,30 @@ if (-not (Test-Path $builtExe)) {
 
 # 5. Binary smoke verification
 if (-not $SkipSmokeTest) {
-    Write-Step "Running Release binary smoke check (--smoke-test-exit)"
-    & $builtExe --smoke-test-exit
-    if ($LASTEXITCODE -ne 0) {
-        throw "Binary smoke check failed (exit code $LASTEXITCODE)"
+    $tmpExitReport = Join-Path ([System.IO.Path]::GetTempPath()) ("sniplet-smoke-exit-$PID-" + [guid]::NewGuid().ToString('N') + '.json')
+    $tmpPinReport = Join-Path ([System.IO.Path]::GetTempPath()) ("sniplet-smoke-pin-$PID-" + [guid]::NewGuid().ToString('N') + '.json')
+    try {
+        Write-Step "Running Release binary smoke check (--smoke-test-exit)"
+        $procExit = Start-Process -FilePath $builtExe -ArgumentList @('--smoke-test-exit', '--report-file', $tmpExitReport) -Wait -PassThru -NoNewWindow
+        if ($procExit.ExitCode -ne 0) {
+            throw "Binary smoke check (--smoke-test-exit) failed (exit code $($procExit.ExitCode))"
+        }
+        if (-not (Test-Path $tmpExitReport)) {
+            throw "Smoke exit report file was not created: $tmpExitReport"
+        }
+
+        Write-Step "Running Release binary smoke check (--smoke-pin-test)"
+        $procPin = Start-Process -FilePath $builtExe -ArgumentList @('--smoke-pin-test', '--report-file', $tmpPinReport) -Wait -PassThru -NoNewWindow
+        if ($procPin.ExitCode -ne 0) {
+            throw "Binary smoke check (--smoke-pin-test) failed (exit code $($procPin.ExitCode))"
+        }
+        if (-not (Test-Path $tmpPinReport)) {
+            throw "Smoke pin report file was not created: $tmpPinReport"
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $tmpExitReport -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $tmpPinReport -Force -ErrorAction SilentlyContinue
     }
 }
 

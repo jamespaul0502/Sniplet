@@ -105,6 +105,16 @@ pub fn create_pin_window(
     img: RgbaImageData,
     bounds: RectI32,
 ) -> Result<PinWindowInfo, SnipletError> {
+    create_pin_window_with_opacity(app, manager, img, bounds, 100)
+}
+
+pub fn create_pin_window_with_opacity(
+    app: &AppHandle,
+    manager: &PinManager,
+    img: RgbaImageData,
+    bounds: RectI32,
+    default_opacity: u8,
+) -> Result<PinWindowInfo, SnipletError> {
     if bounds.width == 0 || bounds.height == 0 {
         return Err(SnipletError::InvalidArgument(
             "pin window bounds width and height must be > 0".into(),
@@ -128,10 +138,11 @@ pub fn create_pin_window(
         )));
     }
 
+    let opacity = default_opacity.clamp(30, 100);
     let data_url = encode_png_data_url(&img)?;
     let pin_id = uuid::Uuid::new_v4().to_string();
     let label = format!("pin-{pin_id}");
-    let url = WebviewUrl::App(format!("pin.html?id={pin_id}").into());
+    let url = WebviewUrl::App(format!("pin.html?id={pin_id}&opacity={opacity}").into());
 
     let window = WebviewWindowBuilder::new(app, &label, url)
         .title("Sniplet Pin")

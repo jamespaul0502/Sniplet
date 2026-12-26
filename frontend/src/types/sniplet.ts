@@ -95,6 +95,15 @@ export interface CaptureSessionPayload {
   image_data_url: string;
   windows: WindowInfo[];
   initial_crop?: Rect | null;
+  is_history?: boolean;
+}
+
+export interface PinWindowInfo {
+  pin_id: string;
+  label: string;
+  bounds: Rect;
+  width: number;
+  height: number;
 }
 
 export type HistorySource = 'region' | 'window' | 'fullscreen' | 'scroll' | string;
@@ -131,4 +140,46 @@ export type ScrollExportAction = 'copy' | 'save' | 'pin';
 export interface TauriErrorLike {
   code?: string;
   message?: string;
+}
+
+export type HotkeyActionKey =
+  | 'capture_region'
+  | 'capture_fullscreen'
+  | 'capture_scroll'
+  | 'open_history';
+
+export interface ShortcutsConfig {
+  capture_region: string;
+  capture_fullscreen: string;
+  capture_scroll: string;
+  open_history: string;
+}
+
+export interface AppSettings {
+  shortcuts: ShortcutsConfig;
+  default_save_dir: string;
+  history_dir: string;
+  launch_at_startup: boolean;
+  default_export_format: ExportFormat;
+  jpeg_quality: number;
+  quick_save_without_dialog: boolean;
+  hide_main_on_capture: boolean;
+  history_max_items: number;
+  pin_default_opacity: number;
+  scroll_frame_delay_ms: number;
+  scroll_max_frames: number;
+}
+
+export interface ActionHotkeyStatus {
+  action: HotkeyActionKey | string;
+  shortcut: string;
+  registered: boolean;
+  error?: string | null;
+}
+
+export interface UpdateSettingsResponse {
+  settings: AppSettings;
+  hotkey_statuses: ActionHotkeyStatus[];
+  warning?: string | null;
+  warnings?: string[];
 }

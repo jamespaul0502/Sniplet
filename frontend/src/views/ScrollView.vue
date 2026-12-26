@@ -5,6 +5,7 @@ import {
   exportScrollResult,
   getCurrentWindowHandle,
   getScrollCaptureStatus,
+  listenEvent,
   openScrollCaptureMode,
   startScrollCapture,
   stopScrollCapture,
@@ -25,6 +26,8 @@ const toastVisible = ref(false);
 
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
+let unlistenRegion: (() => void) | null = null;
+let finalizing = false;
 
 function formatError(err: unknown): string {
   const e = err as TauriErrorLike | undefined;
@@ -77,14 +80,41 @@ function stopPolling() {
   }
 }
 
+async function finalizeScrollCapture(fromManualStop: boolean) {
+  if (finalizing || hasResult.value) return;
+  finalizing = true;
+  stopPolling();
+  try {
+    const finalized = await stopScrollCapture();
+    hasResult.value = true;
+    applyStatus(finalized);
+  } catch (err) {
+    const e = err as TauriErrorLike | undefined;
+    if (e?.code === 'not_found') {
+      try {
+        const latest = await getScrollCaptureStatus();
+        if (latest.finished && (latest.stitched_width || latest.frames_captured > 0)) {
+          hasResult.value = true;
+          applyStatus(latest);
+          return;
+        }
+      } catch {
+        // ignore follow-up status check failure
+      }
+      if (!fromManualStop) return;
+    }
+    statusText.value = `拼接失败: ${formatError(err)}`;
+    active.value = false;
+  } finally {
+    finalizing = false;
+  }
+}
+
 async function pollStatus() {
   try {
     const status = await getScrollCaptureStatus();
     if (status.finished && !status.active && !hasResult.value && !status.error) {
-      const finalized = await stopScrollCapture();
-      hasResult.value = true;
-      applyStatus(finalized);
-      stopPolling();
+      await finalizeScrollCapture(false);
       return;
     }
     applyStatus(status);
@@ -124,6 +154,7 @@ async function handleReselect() {
 
 async function handleBegin() {
   hasResult.value = false;
+  finalizing = false;
   previewUrl.value = '';
   try {
     await startScrollCapture(readRegion());
@@ -135,15 +166,7 @@ async function handleBegin() {
 }
 
 async function handleStop() {
-  stopPolling();
-  try {
-    const finalized = await stopScrollCapture();
-    hasResult.value = true;
-    applyStatus(finalized);
-  } catch (err) {
-    statusText.value = `拼接失败: ${formatError(err)}`;
-    active.value = false;
-  }
+  await finalizeScrollCapture(true);
 }
 
 async function handleCopy() {
@@ -157,7 +180,7 @@ async function handleCopy() {
 
 async function handleSave() {
   try {
-    const savedPath = await exportScrollResult('save', null, 'png');
+    const savedPath = await exportScrollResult('save', null, null);
     if (savedPath) {
       showToast(`已保存: ${savedPath}`);
     }
@@ -195,6 +218,34 @@ onMounted(async () => {
   if (params.has('h')) regH.value = Number(params.get('h')) || 500;
 
   try {
+    unlistenRegion = await listenEvent<Rect>('sniplet://scroll-hud-region', async (region) => {
+      if (!region) return;
+      regX.value = Math.round(region.x);
+      regY.value = Math.round(region.y);
+      regW.value = Math.max(10, Math.round(region.width));
+      regH.value = Math.max(10, Math.round(region.height));
+
+      hasResult.value = false;
+      finalizing = false;
+      previewUrl.value = '';
+      statusText.value = '正在准备滚动截屏...';
+      active.value = true;
+      startPolling();
+
+      try {
+        const status = await getScrollCaptureStatus();
+        if (status.active || status.error || status.finished) {
+          applyStatus(status);
+        }
+      } catch (err) {
+        console.error('Scroll HUD status refresh failed:', err);
+      }
+    });
+  } catch {
+    // ignore outside Tauri
+  }
+
+  try {
     const status = await getScrollCaptureStatus();
     applyStatus(status);
     if (status.active) {
@@ -208,6 +259,10 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   stopPolling();
   if (toastTimer) clearTimeout(toastTimer);
+  if (unlistenRegion) {
+    unlistenRegion();
+    unlistenRegion = null;
+  }
 });
 </script>
 

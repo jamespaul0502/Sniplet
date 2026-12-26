@@ -1,12 +1,15 @@
 import type {
+  AppSettings,
   BackendAnnotationOp,
   CaptureSessionPayload,
   ExportFormat,
   HistoryEntry,
   LifecycleStatus,
+  PinWindowInfo,
   Rect,
   ScrollCaptureStatus,
   ScrollExportAction,
+  UpdateSettingsResponse,
   WindowInfo,
 } from '../types/sniplet';
 
@@ -18,6 +21,12 @@ export interface TauriWindowHandle {
 interface TauriGlobal {
   core?: {
     invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  };
+  event?: {
+    listen?: <T = unknown>(
+      event: string,
+      handler: (event: { payload: T }) => void,
+    ) => Promise<() => void>;
   };
   webviewWindow?: {
     getCurrentWebviewWindow?: () => TauriWindowHandle | null;
@@ -64,6 +73,20 @@ export async function invokeCommand<T = unknown>(
   return core.invoke<T>(cmd, args);
 }
 
+export async function listenEvent<T = unknown>(
+  eventName: string,
+  handler: (payload: T) => void,
+): Promise<() => void> {
+  const tauri = typeof window !== 'undefined' ? window.__TAURI__ : undefined;
+  const listen = tauri?.event?.listen;
+  if (!listen) {
+    return () => {};
+  }
+  return listen<T>(eventName, (event) => {
+    handler(event.payload);
+  });
+}
+
 // Capture
 export const startCaptureSession = (mode: string) =>
   invokeCommand<CaptureSessionPayload>('start_capture_session', { mode });
@@ -104,7 +127,7 @@ export const saveImageDialogOrPath = (
   cropRect: Rect,
   ops: BackendAnnotationOp[],
   path: string | null = null,
-  format: ExportFormat = 'png',
+  format: ExportFormat | null = null,
 ) => invokeCommand<string | null>('save_image_dialog_or_path', { sessionId, cropRect, ops, path, format });
 
 export const copyAnnotatedToClipboard = (
@@ -122,7 +145,7 @@ export const pinAnnotatedImage = (
   cropRect: Rect,
   ops: BackendAnnotationOp[],
   screenPos: Rect | null = null,
-) => invokeCommand<string>('pin_annotated_image', { sessionId, cropRect, ops, screenPos });
+) => invokeCommand<PinWindowInfo>('pin_annotated_image', { sessionId, cropRect, ops, screenPos });
 
 export const getPinData = (pinId: string) =>
   invokeCommand<string>('get_pin_data', { pinId });
@@ -142,7 +165,7 @@ export const copyPinImage = (pinId: string) =>
 export const savePinImage = (
   pinId: string,
   path: string | null = null,
-  format: ExportFormat = 'png',
+  format: ExportFormat | null = null,
 ) => invokeCommand<string | null>('save_pin_image', { pinId, path, format });
 
 // Scroll
@@ -171,20 +194,26 @@ export const listHistory = () =>
 export const getHistoryImageDataUrl = (id: string) =>
   invokeCommand<string>('get_history_image_data_url', { id });
 
+export const getHistoryThumbnailDataUrl = (
+  id: string,
+  maxWidth = 480,
+  maxHeight = 320,
+) => invokeCommand<string>('get_history_thumbnail_data_url', { id, maxWidth, maxHeight });
+
 export const copyHistoryItem = (id: string) =>
   invokeCommand<void>('copy_history_item', { id });
 
 export const saveHistoryItem = (
   id: string,
   path: string | null = null,
-  format: ExportFormat = 'png',
+  format: ExportFormat | null = null,
 ) => invokeCommand<string | null>('save_history_item', { id, path, format });
 
 export const pinHistoryItem = (id: string) =>
-  invokeCommand<string>('pin_history_item', { id });
+  invokeCommand<PinWindowInfo>('pin_history_item', { id });
 
 export const openHistoryForAnnotation = (id: string) =>
-  invokeCommand<void>('open_history_for_annotation', { id });
+  invokeCommand<CaptureSessionPayload>('open_history_for_annotation', { id });
 
 export const deleteHistoryItem = (id: string) =>
   invokeCommand<void>('delete_history_item', { id });
@@ -195,3 +224,16 @@ export const getLifecycleState = () =>
 
 export const exitApp = () =>
   invokeCommand<void>('exit_app');
+
+// Settings
+export const getSettings = () =>
+  invokeCommand<AppSettings>('get_settings');
+
+export const updateSettings = (settings: AppSettings) =>
+  invokeCommand<UpdateSettingsResponse>('update_settings', { settings });
+
+export const resetSettings = () =>
+  invokeCommand<UpdateSettingsResponse>('reset_settings');
+
+export const pickDirectory = (initialDir: string | null = null) =>
+  invokeCommand<string | null>('pick_directory', { initialDir });

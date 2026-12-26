@@ -1,29 +1,38 @@
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use parking_lot::Mutex;
+use tauri::menu::MenuItem;
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, PhysicalSize, Position, Size, State, WebviewUrl,
-    WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, State, WebviewUrl,
+    WebviewWindowBuilder, Wry,
 };
 use tauri_plugin_dialog::DialogExt;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW,
 };
 
 use crate::annotate;
 use crate::capture;
 use crate::history::HistoryStore;
-use crate::lifecycle::AppLifecycleState;
+use crate::lifecycle::{
+    format_tray_capture_label, format_tray_history_label, AppLifecycleState,
+};
 use crate::pin::{self, PinManager};
 use crate::scroll::ScrollCaptureManager;
+use crate::settings::{
+    self, parse_shortcuts_bindings, SettingsStore, StartupManager,
+};
 use crate::types::{
-    AnnotationOp, CaptureSessionPayload, CaptureSourceKind, HistoryEntryMeta, ImageFormat,
-    LifecycleStatusDto, PinWindowInfo, RectI32, RgbaImageData, ScrollCaptureStatus, SnipletError,
-    StitchConfig, WindowInfo,
+    default_history_dir_path, AnnotationOp, AppSettings, CaptureSessionPayload, CaptureSourceKind,
+    HistoryEntryMeta, ImageFormat, LifecycleStatusDto, PinWindowInfo, RectI32, RgbaImageData,
+    ScrollCaptureStatus, SnipletError, UpdateSettingsResponse, WindowInfo,
 };
 
 #[derive(Debug, Clone)]
@@ -34,57 +43,220 @@ pub struct ActiveCaptureSession {
     pub source: CaptureSourceKind,
     pub windows: Vec<WindowInfo>,
     pub initial_crop: Option<RectI32>,
+    pub is_history: bool,
     pub recorded: bool,
+    pub cached_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct LastStitchedResult {
     pub image: RgbaImageData,
+    pub frames_captured: u32,
     pub recorded: bool,
 }
 
 #[derive(Clone)]
 pub struct AppState {
     pub lifecycle: Arc<AppLifecycleState>,
+    pub settings: Arc<SettingsStore>,
     pub history: Arc<HistoryStore>,
     pub pins: Arc<PinManager>,
     pub scroll: Arc<ScrollCaptureManager>,
     pub active_session: Arc<Mutex<Option<ActiveCaptureSession>>>,
     pub last_stitched: Arc<Mutex<Option<LastStitchedResult>>>,
+    pub tray_capture_item: Arc<Mutex<Option<MenuItem<Wry>>>>,
+    pub tray_history_item: Arc<Mutex<Option<MenuItem<Wry>>>>,
+    pub capture_in_flight: Arc<Mutex<()>>,
+    pub overlay_ready: Arc<AtomicBool>,
+    pub scroll_hud_ready: Arc<AtomicBool>,
 }
 
 impl AppState {
     pub fn new(lifecycle: Arc<AppLifecycleState>) -> Result<Self, SnipletError> {
-        let history_dir = default_history_dir();
+        let settings_store = Arc::new(SettingsStore::new(SettingsStore::default_path())?);
+        let initial_settings = settings_store.get();
+        let history_dir = PathBuf::from(&initial_settings.history_dir);
         let history = Arc::new(HistoryStore::new(history_dir)?);
+        let _ = history.set_max_items(initial_settings.history_max_items as usize);
+
+        let scroll = Arc::new(ScrollCaptureManager::new());
+        lifecycle.set_scroll_manager(Arc::clone(&scroll));
+
         Ok(Self {
             lifecycle,
+            settings: settings_store,
             history,
             pins: Arc::new(PinManager::new()),
-            scroll: Arc::new(ScrollCaptureManager::new()),
+            scroll,
             active_session: Arc::new(Mutex::new(None)),
             last_stitched: Arc::new(Mutex::new(None)),
+            tray_capture_item: Arc::new(Mutex::new(None)),
+            tray_history_item: Arc::new(Mutex::new(None)),
+            capture_in_flight: Arc::new(Mutex::new(())),
+            overlay_ready: Arc::new(AtomicBool::new(false)),
+            scroll_hud_ready: Arc::new(AtomicBool::new(false)),
         })
     }
 }
 
 pub fn default_history_dir() -> PathBuf {
-    dirs::data_local_dir()
-        .map(|p| p.join("Sniplet").join("history"))
-        .unwrap_or_else(|| std::env::temp_dir().join("sniplet-history"))
+    default_history_dir_path()
 }
 
-fn to_session_payload(session: &ActiveCaptureSession) -> Result<CaptureSessionPayload, SnipletError> {
-    let image_data_url = capture::encode_png_data_url(&session.image)?;
-    Ok(CaptureSessionPayload {
-        session_id: session.session_id.clone(),
-        virtual_bounds: session.virtual_bounds,
-        width: session.image.width,
-        height: session.image.height,
+struct TopmostRestorer {
+    hwnd: isize,
+}
+
+impl TopmostRestorer {
+    fn lower(hwnd: isize) -> Option<Self> {
+        if hwnd == 0 {
+            return None;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                HWND(hwnd as *mut c_void),
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        Some(Self { hwnd })
+    }
+}
+
+impl Drop for TopmostRestorer {
+    fn drop(&mut self) {
+        if self.hwnd != 0 {
+            unsafe {
+                let _ = SetWindowPos(
+                    HWND(self.hwnd as *mut c_void),
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
+fn build_session_payload_from_parts(
+    session_id: String,
+    virtual_bounds: RectI32,
+    width: u32,
+    height: u32,
+    image_data_url: String,
+    windows: Vec<WindowInfo>,
+    initial_crop: Option<RectI32>,
+    is_history: bool,
+) -> CaptureSessionPayload {
+    CaptureSessionPayload {
+        session_id,
+        virtual_bounds,
+        width,
+        height,
         image_data_url,
-        windows: session.windows.clone(),
-        initial_crop: session.initial_crop,
-    })
+        windows,
+        initial_crop,
+        is_history,
+    }
+}
+
+fn encode_and_get_active_payload(
+    state: &AppState,
+    expected_session_id: Option<&str>,
+) -> Result<Option<CaptureSessionPayload>, SnipletError> {
+    enum SessionExtract {
+        Empty,
+        Cached(CaptureSessionPayload),
+        NeedsEncode {
+            session_id: String,
+            image: RgbaImageData,
+            virtual_bounds: RectI32,
+            windows: Vec<WindowInfo>,
+            initial_crop: Option<RectI32>,
+            is_history: bool,
+        },
+    }
+
+    let extracted = {
+        let guard = state.active_session.lock();
+        match &*guard {
+            None => SessionExtract::Empty,
+            Some(s) => {
+                if let Some(exp) = expected_session_id {
+                    if s.session_id != exp {
+                        return Err(SnipletError::NotFound(format!(
+                            "capture session '{exp}' is no longer active"
+                        )));
+                    }
+                }
+                if let Some(ref cached) = s.cached_data_url {
+                    SessionExtract::Cached(build_session_payload_from_parts(
+                        s.session_id.clone(),
+                        s.virtual_bounds,
+                        s.image.width,
+                        s.image.height,
+                        cached.clone(),
+                        s.windows.clone(),
+                        s.initial_crop,
+                        s.is_history,
+                    ))
+                } else {
+                    SessionExtract::NeedsEncode {
+                        session_id: s.session_id.clone(),
+                        image: s.image.clone(),
+                        virtual_bounds: s.virtual_bounds,
+                        windows: s.windows.clone(),
+                        initial_crop: s.initial_crop,
+                        is_history: s.is_history,
+                    }
+                }
+            }
+        }
+    };
+
+    match extracted {
+        SessionExtract::Empty => Ok(None),
+        SessionExtract::Cached(payload) => Ok(Some(payload)),
+        SessionExtract::NeedsEncode {
+            session_id,
+            image,
+            virtual_bounds,
+            windows,
+            initial_crop,
+            is_history,
+        } => {
+            let width = image.width;
+            let height = image.height;
+            let data_url = capture::encode_png_data_url_fast(&image)?;
+
+            {
+                let mut guard = state.active_session.lock();
+                if let Some(ref mut s) = *guard {
+                    if s.session_id == session_id && s.cached_data_url.is_none() {
+                        s.cached_data_url = Some(data_url.clone());
+                    }
+                }
+            }
+
+            Ok(Some(build_session_payload_from_parts(
+                session_id,
+                virtual_bounds,
+                width,
+                height,
+                data_url,
+                windows,
+                initial_crop,
+                is_history,
+            )))
+        }
+    }
 }
 
 fn hide_overlay_if_open(app: &AppHandle) -> bool {
@@ -117,6 +289,35 @@ pub fn open_overlay_window(
     let height = bounds.height.max(1);
 
     if let Some(window) = app.get_webview_window("overlay") {
+        let _ = window.unminimize();
+        let is_ready = app.state::<AppState>().overlay_ready.load(Ordering::SeqCst);
+
+        if is_ready {
+            window.set_position(Position::Physical(PhysicalPosition::new(bounds.x, bounds.y)))?;
+            window.set_size(Size::Physical(PhysicalSize::new(width, height)))?;
+            if let Ok(hwnd) = window.hwnd() {
+                unsafe {
+                    let _ = SetWindowPos(
+                        HWND(hwnd.0 as *mut c_void),
+                        Some(HWND_TOPMOST),
+                        bounds.x,
+                        bounds.y,
+                        width as i32,
+                        height as i32,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+            }
+            window.show()?;
+            window.set_focus()?;
+            app.emit_to(
+                "overlay",
+                "sniplet://overlay-session-ready",
+                serde_json::json!({ "mode": mode_query }),
+            )?;
+            return Ok(());
+        }
+
         let _ = window.hide();
         window.set_position(Position::Physical(PhysicalPosition::new(bounds.x, bounds.y)))?;
         window.set_size(Size::Physical(PhysicalSize::new(width, height)))?;
@@ -207,12 +408,10 @@ fn compute_scroll_hud_bounds(region: RectI32) -> RectI32 {
     } else if above_y >= screen.y + 8 {
         above_y
     } else {
-        // Region spans nearly the full screen height: place compact HUD in bottom-right away from center.
         (screen_bottom - hud_h as i32 - 16).max(screen.y + 8)
     };
 
     let chosen_x = if chosen_y >= region.y && chosen_y < region.y + region.height as i32 {
-        // Ensure HUD doesn't cover the center point where SetCursorPos + SendInput wheel lands.
         let center_x = region.x + (region.width as i32) / 2;
         if preferred_x <= center_x && preferred_x + hud_w as i32 >= center_x {
             let right_try = center_x + 40;
@@ -256,13 +455,36 @@ pub fn open_scroll_hud(app: &AppHandle, region: Option<RectI32>) -> Result<(), S
     };
 
     if let Some(window) = app.get_webview_window("scroll") {
-        let _ = window.hide();
+        let is_ready = app.state::<AppState>().scroll_hud_ready.load(Ordering::SeqCst);
         window.set_position(Position::Physical(PhysicalPosition::new(bounds.x, bounds.y)))?;
         window.set_size(Size::Physical(PhysicalSize::new(
             bounds.width,
             bounds.height,
         )))?;
         window.set_ignore_cursor_events(false)?;
+
+        if is_ready {
+            if let Ok(hwnd) = window.hwnd() {
+                unsafe {
+                    let _ = SetWindowPos(
+                        HWND(hwnd.0 as *mut c_void),
+                        Some(HWND_TOPMOST),
+                        bounds.x,
+                        bounds.y,
+                        bounds.width as i32,
+                        bounds.height as i32,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+            }
+            window.show()?;
+            if let Some(r) = region {
+                let _ = app.emit_to("scroll", "sniplet://scroll-hud-region", r);
+            }
+            return Ok(());
+        }
+
+        let _ = window.hide();
         let target_js = format!(
             "window.location.replace({});",
             serde_json::to_string(&url_str)?
@@ -283,7 +505,6 @@ pub fn open_scroll_hud(app: &AppHandle, region: Option<RectI32>) -> Result<(), S
             }
         }
         window.show()?;
-        window.set_focus()?;
         return Ok(());
     }
 
@@ -315,19 +536,31 @@ pub fn open_scroll_hud(app: &AppHandle, region: Option<RectI32>) -> Result<(), S
         }
     }
     window.show()?;
-    window.set_focus()?;
     Ok(())
 }
 
-pub fn create_capture_session_internal(
+fn create_capture_session_raw(
     app: &AppHandle,
     state: &AppState,
     mode: CaptureSourceKind,
-) -> Result<CaptureSessionPayload, SnipletError> {
+) -> Result<(String, RectI32), SnipletError> {
     capture::ensure_per_monitor_v2_dpi();
 
+    let hide_main = state.settings.get().hide_main_on_capture;
+    let mut hid_main = false;
+    if hide_main {
+        if let Some(main_win) = app.get_webview_window("main") {
+            if main_win.is_visible().unwrap_or(false) {
+                let _ = main_win.hide();
+                hid_main = true;
+            }
+        }
+    }
+
     let hid_overlay = hide_overlay_if_open(app);
-    if hid_overlay {
+    if hid_main {
+        std::thread::sleep(Duration::from_millis(100));
+    } else if hid_overlay {
         std::thread::sleep(Duration::from_millis(60));
     }
 
@@ -349,19 +582,31 @@ pub fn create_capture_session_internal(
         _ => None,
     };
 
+    let session_id = uuid::Uuid::new_v4().to_string();
     let session = ActiveCaptureSession {
-        session_id: uuid::Uuid::new_v4().to_string(),
+        session_id: session_id.clone(),
         image,
         virtual_bounds,
         source: mode,
         windows,
         initial_crop,
+        is_history: false,
         recorded: false,
+        cached_data_url: None,
     };
 
-    let payload = to_session_payload(&session)?;
     *state.active_session.lock() = Some(session);
-    Ok(payload)
+    Ok((session_id, virtual_bounds))
+}
+
+pub fn create_capture_session_internal(
+    app: &AppHandle,
+    state: &AppState,
+    mode: CaptureSourceKind,
+) -> Result<CaptureSessionPayload, SnipletError> {
+    let (session_id, _) = create_capture_session_raw(app, state, mode)?;
+    encode_and_get_active_payload(state, Some(&session_id))?
+        .ok_or_else(|| SnipletError::NotFound("no active capture session".into()))
 }
 
 pub fn trigger_capture_and_open_overlay(
@@ -370,8 +615,11 @@ pub fn trigger_capture_and_open_overlay(
     mode_query: Option<&str>,
 ) -> Result<(), SnipletError> {
     let state = app.state::<AppState>();
-    let payload = create_capture_session_internal(app, &state, mode)?;
-    open_overlay_window(app, payload.virtual_bounds, mode_query)
+    let Some(_in_flight_guard) = state.capture_in_flight.try_lock() else {
+        return Ok(());
+    };
+    let (_session_id, virtual_bounds) = create_capture_session_raw(app, &state, mode)?;
+    open_overlay_window(app, virtual_bounds, mode_query)
 }
 
 fn render_session_image(
@@ -382,9 +630,9 @@ fn render_session_image(
 ) -> Result<(RgbaImageData, CaptureSourceKind, RectI32), SnipletError> {
     let (base_img, source, virtual_bounds) = {
         let guard = state.active_session.lock();
-        let session = guard.as_ref().ok_or_else(|| {
-            SnipletError::NotFound("no active capture session".into())
-        })?;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| SnipletError::NotFound("no active capture session".into()))?;
         if session.session_id != session_id {
             return Err(SnipletError::NotFound(format!(
                 "capture session '{session_id}' is no longer active"
@@ -435,20 +683,65 @@ fn format_extension_and_filter(format: ImageFormat) -> (&'static str, &'static s
     }
 }
 
+fn save_image_with_quality(
+    img: &RgbaImageData,
+    path: &Path,
+    fmt: ImageFormat,
+    jpeg_quality: u8,
+) -> Result<(), SnipletError> {
+    match fmt {
+        ImageFormat::Jpeg => capture::save_jpeg_wic_with_quality(path, img, jpeg_quality),
+        _ => capture::save_image(img, path, fmt),
+    }
+}
+
+fn default_timestamp_stem() -> String {
+    format!("Sniplet_{}", chrono::Local::now().format("%Y%m%d_%H%M%S"))
+}
+
+fn unique_quick_save_path(dir: &Path, fmt: ImageFormat) -> Result<PathBuf, SnipletError> {
+    std::fs::create_dir_all(dir)?;
+    let (ext, _) = format_extension_and_filter(fmt);
+    let stem = default_timestamp_stem();
+    let first = dir.join(format!("{stem}.{ext}"));
+    if !first.exists() {
+        return Ok(first);
+    }
+    for idx in 1..=10_000u32 {
+        let candidate = dir.join(format!("{stem}-{idx}.{ext}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Ok(dir.join(format!("{stem}-{}.{ext}", uuid::Uuid::new_v4())))
+}
+
 async fn pick_save_path(
     app: &AppHandle,
     format: ImageFormat,
     default_name: &str,
+    initial_dir: Option<&Path>,
 ) -> Result<Option<PathBuf>, SnipletError> {
     let (ext, filter_name) = format_extension_and_filter(format);
     let (tx, rx) = tokio::sync::oneshot::channel();
-    app.dialog()
+    let mut builder = app
+        .dialog()
         .file()
         .add_filter(filter_name, &[ext])
-        .set_file_name(format!("{default_name}.{ext}"))
-        .save_file(move |file_path| {
-            let _ = tx.send(file_path);
-        });
+        .set_file_name(format!("{default_name}.{ext}"));
+
+    if let Some(dir) = initial_dir {
+        if !dir.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(dir);
+            if dir.is_dir() {
+                builder = builder.set_directory(dir);
+            }
+        }
+    }
+
+    builder.save_file(move |file_path| {
+        let _ = tx.send(file_path);
+    });
 
     match rx.await {
         Ok(Some(fp)) => {
@@ -465,44 +758,130 @@ async fn pick_save_path(
     }
 }
 
+fn ensure_writable_dir(dir: &Path) -> Result<(), SnipletError> {
+    std::fs::create_dir_all(dir)?;
+    let probe = dir.join(format!(".sniplet_write_probe_{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::write(&probe, b"ok")?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+fn update_tray_labels_for_settings(state: &AppState, settings: &AppSettings) {
+    if let Some(ref item) = *state.tray_capture_item.lock() {
+        let _ = item.set_text(format_tray_capture_label(&settings.shortcuts.capture_region));
+    }
+    if let Some(ref item) = *state.tray_history_item.lock() {
+        let _ = item.set_text(format_tray_history_label(&settings.shortcuts.open_history));
+    }
+}
+
+fn apply_settings_change_blocking(
+    app: &AppHandle,
+    state: &AppState,
+    new_settings: AppSettings,
+) -> Result<UpdateSettingsResponse, SnipletError> {
+    settings::validate_settings(&new_settings)?;
+
+    let save_dir = PathBuf::from(new_settings.default_save_dir.trim());
+    ensure_writable_dir(&save_dir)?;
+
+    let new_history_dir = PathBuf::from(new_settings.history_dir.trim());
+    ensure_writable_dir(&new_history_dir)?;
+
+    state.history.switch_base_dir(new_history_dir)?;
+    state
+        .history
+        .set_max_items(new_settings.history_max_items as usize)?;
+
+    let saved_settings = state.settings.save(&new_settings)?;
+
+    StartupManager::default().set_enabled(saved_settings.launch_at_startup)?;
+
+    let bindings = parse_shortcuts_bindings(&saved_settings.shortcuts)?;
+    let hotkey_statuses = state.lifecycle.update_hotkeys(bindings)?;
+
+    update_tray_labels_for_settings(state, &saved_settings);
+
+    let mut warnings = Vec::new();
+    for st in &hotkey_statuses {
+        if !st.registered && !st.shortcut.is_empty() {
+            warnings.push(format!(
+                "{:?} ({}) registration failed{}",
+                st.action,
+                st.shortcut,
+                st.error
+                    .as_ref()
+                    .map(|e| format!(": {e}"))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    let warning = if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join("; "))
+    };
+
+    let _ = app.emit("sniplet://settings-updated", &saved_settings);
+
+    Ok(UpdateSettingsResponse {
+        settings: saved_settings,
+        hotkey_statuses,
+        warning,
+        warnings,
+    })
+}
+
 #[tauri::command]
 pub async fn start_capture_session(
     app: AppHandle,
     state: State<'_, AppState>,
     mode: CaptureSourceKind,
 ) -> Result<CaptureSessionPayload, SnipletError> {
-    create_capture_session_internal(&app, &state, mode)
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        create_capture_session_internal(&app, &state, mode)
+    })
+    .await?
 }
 
 #[tauri::command]
 pub async fn get_active_capture_session(
     state: State<'_, AppState>,
 ) -> Result<Option<CaptureSessionPayload>, SnipletError> {
-    let guard = state.active_session.lock();
-    match &*guard {
-        Some(session) => Ok(Some(to_session_payload(session)?)),
-        None => Ok(None),
-    }
+    let state = state.inner().clone();
+    state.overlay_ready.store(true, Ordering::SeqCst);
+    tauri::async_runtime::spawn_blocking(move || encode_and_get_active_payload(&state, None))
+        .await?
 }
 
 #[tauri::command]
 pub async fn capture_region_now(rect: RectI32) -> Result<String, SnipletError> {
-    capture::ensure_per_monitor_v2_dpi();
-    let img = capture::capture_region(rect)?;
-    capture::encode_png_data_url(&img)
+    tauri::async_runtime::spawn_blocking(move || {
+        capture::ensure_per_monitor_v2_dpi();
+        let img = capture::capture_region(rect)?;
+        capture::encode_png_data_url_fast(&img)
+    })
+    .await?
 }
 
 #[tauri::command]
 pub async fn enumerate_windows_cmd() -> Result<Vec<WindowInfo>, SnipletError> {
-    capture::ensure_per_monitor_v2_dpi();
-    Ok(capture::enumerate_windows(Some(std::process::id())))
+    tauri::async_runtime::spawn_blocking(move || {
+        capture::ensure_per_monitor_v2_dpi();
+        Ok(capture::enumerate_windows(Some(std::process::id())))
+    })
+    .await?
 }
 
 #[tauri::command]
 pub async fn capture_window_cmd(hwnd: isize) -> Result<String, SnipletError> {
-    capture::ensure_per_monitor_v2_dpi();
-    let img = capture::capture_window(hwnd)?;
-    capture::encode_png_data_url(&img)
+    tauri::async_runtime::spawn_blocking(move || {
+        capture::ensure_per_monitor_v2_dpi();
+        let img = capture::capture_window(hwnd)?;
+        capture::encode_png_data_url_fast(&img)
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -512,8 +891,12 @@ pub async fn export_annotated_image(
     crop_rect: RectI32,
     ops: Vec<AnnotationOp>,
 ) -> Result<String, SnipletError> {
-    let (img, _, _) = render_session_image(&state, &session_id, crop_rect, &ops)?;
-    capture::encode_png_data_url(&img)
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (img, _, _) = render_session_image(&state, &session_id, crop_rect, &ops)?;
+        capture::encode_png_data_url_fast(&img)
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -524,15 +907,34 @@ pub async fn save_image_dialog_or_path(
     crop_rect: RectI32,
     ops: Vec<AnnotationOp>,
     path: Option<String>,
-    format: ImageFormat,
+    format: Option<ImageFormat>,
 ) -> Result<String, SnipletError> {
-    let (img, source, _) = render_session_image(&state, &session_id, crop_rect, &ops)?;
+    let state_clone = state.inner().clone();
+    let cfg = state_clone.settings.get();
+    let fmt = format.unwrap_or(cfg.default_export_format);
+
+    let (img, source, _) = tauri::async_runtime::spawn_blocking({
+        let st = state_clone.clone();
+        let sid = session_id.clone();
+        move || render_session_image(&st, &sid, crop_rect, &ops)
+    })
+    .await??;
 
     let target_path = match path {
         Some(p) if !p.trim().is_empty() => PathBuf::from(p),
+        _ if cfg.quick_save_without_dialog => {
+            unique_quick_save_path(Path::new(&cfg.default_save_dir), fmt)?
+        }
         _ => {
             let was_overlay_visible = hide_overlay_if_open(&app);
-            let picked = pick_save_path(&app, format, "sniplet-capture").await?;
+            let stem = default_timestamp_stem();
+            let picked = pick_save_path(
+                &app,
+                fmt,
+                &stem,
+                Some(Path::new(&cfg.default_save_dir)),
+            )
+            .await?;
             match picked {
                 Some(p) => p,
                 None => {
@@ -545,10 +947,18 @@ pub async fn save_image_dialog_or_path(
         }
     };
 
-    capture::save_image(&img, &target_path, format)?;
-    record_session_once(&state, &session_id, &img, source)?;
-    let _ = hide_overlay_if_open(&app);
-    Ok(target_path.to_string_lossy().into_owned())
+    let saved_str = target_path.to_string_lossy().into_owned();
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), SnipletError> {
+        save_image_with_quality(&img, &target_path, fmt, cfg.jpeg_quality)?;
+        record_session_once(&state_clone, &session_id, &img, source)?;
+        let _ = hide_overlay_if_open(&app_clone);
+        *state_clone.active_session.lock() = None;
+        Ok(())
+    })
+    .await??;
+
+    Ok(saved_str)
 }
 
 #[tauri::command]
@@ -559,17 +969,25 @@ pub async fn copy_annotated_to_clipboard(
     crop_rect: RectI32,
     ops: Vec<AnnotationOp>,
 ) -> Result<(), SnipletError> {
-    let (img, source, _) = render_session_image(&state, &session_id, crop_rect, &ops)?;
-    capture::copy_image_to_clipboard(&img)?;
-    record_session_once(&state, &session_id, &img, source)?;
-    let _ = hide_overlay_if_open(&app);
-    Ok(())
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (img, source, _) = render_session_image(&state, &session_id, crop_rect, &ops)?;
+        capture::copy_image_to_clipboard(&img)?;
+        record_session_once(&state, &session_id, &img, source)?;
+        let _ = hide_overlay_if_open(&app);
+        *state.active_session.lock() = None;
+        Ok(())
+    })
+    .await?
 }
 
 #[tauri::command]
 pub async fn read_clipboard_image_data_url() -> Result<String, SnipletError> {
-    let img = capture::read_image_from_clipboard()?;
-    capture::encode_png_data_url(&img)
+    tauri::async_runtime::spawn_blocking(move || {
+        let img = capture::read_image_from_clipboard()?;
+        capture::encode_png_data_url_fast(&img)
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -581,70 +999,107 @@ pub async fn pin_annotated_image(
     ops: Vec<AnnotationOp>,
     screen_pos: Option<RectI32>,
 ) -> Result<PinWindowInfo, SnipletError> {
-    let (img, source, virtual_bounds) = render_session_image(&state, &session_id, crop_rect, &ops)?;
+    let state = state.inner().clone();
+    let default_opacity = state.settings.get().pin_default_opacity;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (img, source, virtual_bounds) =
+            render_session_image(&state, &session_id, crop_rect, &ops)?;
 
-    let bounds = match screen_pos {
-        Some(pos) if pos.width > 0 && pos.height > 0 => pos,
-        Some(pos) => RectI32 {
-            x: pos.x,
-            y: pos.y,
-            width: img.width,
-            height: img.height,
-        },
-        None => RectI32 {
-            x: virtual_bounds.x + crop_rect.x,
-            y: virtual_bounds.y + crop_rect.y,
-            width: img.width,
-            height: img.height,
-        },
-    };
+        let bounds = match screen_pos {
+            Some(pos) if pos.width > 0 && pos.height > 0 => pos,
+            Some(pos) => RectI32 {
+                x: pos.x,
+                y: pos.y,
+                width: img.width,
+                height: img.height,
+            },
+            None => RectI32 {
+                x: virtual_bounds.x + crop_rect.x,
+                y: virtual_bounds.y + crop_rect.y,
+                width: img.width,
+                height: img.height,
+            },
+        };
 
-    let info = pin::create_pin_window(&app, &state.pins, img.clone(), bounds)?;
-    record_session_once(&state, &session_id, &img, source)?;
-    let _ = hide_overlay_if_open(&app);
-    Ok(info)
+        let info = pin::create_pin_window_with_opacity(
+            &app,
+            &state.pins,
+            img.clone(),
+            bounds,
+            default_opacity,
+        )?;
+        record_session_once(&state, &session_id, &img, source)?;
+        let _ = hide_overlay_if_open(&app);
+        *state.active_session.lock() = None;
+        Ok(info)
+    })
+    .await?
 }
 
 #[tauri::command]
-pub fn get_pin_data(state: State<'_, AppState>, pin_id: String) -> Result<String, SnipletError> {
-    pin::get_pin_data_url(&state.pins, &pin_id)
+pub async fn get_pin_data(
+    state: State<'_, AppState>,
+    pin_id: String,
+) -> Result<String, SnipletError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || pin::get_pin_data_url(&state.pins, &pin_id))
+        .await?
 }
 
 #[tauri::command]
-pub fn move_pin_window(
+pub async fn move_pin_window(
     app: AppHandle,
     state: State<'_, AppState>,
     pin_id: String,
     x: i32,
     y: i32,
 ) -> Result<(), SnipletError> {
-    pin::move_pin_window(&app, &state.pins, &pin_id, x, y)
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        pin::move_pin_window(&app, &state.pins, &pin_id, x, y)
+    })
+    .await?
 }
 
 #[tauri::command]
-pub fn resize_pin_window(
+pub async fn resize_pin_window(
     app: AppHandle,
     state: State<'_, AppState>,
     pin_id: String,
     width: u32,
     height: u32,
 ) -> Result<(), SnipletError> {
-    pin::resize_pin_window(&app, &state.pins, &pin_id, width, height)
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        pin::resize_pin_window(&app, &state.pins, &pin_id, width, height)
+    })
+    .await?
 }
 
 #[tauri::command]
-pub fn close_pin_window(
+pub async fn close_pin_window(
     app: AppHandle,
     state: State<'_, AppState>,
     pin_id: String,
 ) -> Result<(), SnipletError> {
-    pin::close_pin_window(&app, &state.pins, &pin_id)
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        pin::close_pin_window(&app, &state.pins, &pin_id)
+    })
+    .await?
 }
 
 #[tauri::command]
-pub fn copy_pin_image(state: State<'_, AppState>, pin_id: String) -> Result<(), SnipletError> {
-    let img = state.pins.get_image(&pin_id)?;
-    capture::copy_image_to_clipboard(&img)
+pub async fn copy_pin_image(
+    state: State<'_, AppState>,
+    pin_id: String,
+) -> Result<(), SnipletError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let img = state.pins.get_image(&pin_id)?;
+        capture::copy_image_to_clipboard(&img)
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -653,17 +1108,49 @@ pub async fn save_pin_image(
     state: State<'_, AppState>,
     pin_id: String,
     path: Option<String>,
-    format: ImageFormat,
+    format: Option<ImageFormat>,
 ) -> Result<String, SnipletError> {
-    let img = state.pins.get_image(&pin_id)?;
+    let state_clone = state.inner().clone();
+    let cfg = state_clone.settings.get();
+    let fmt = format.unwrap_or(cfg.default_export_format);
+
+    let (img, pin_hwnd) = tauri::async_runtime::spawn_blocking({
+        let st = state_clone.clone();
+        let pid = pin_id.clone();
+        move || -> Result<(RgbaImageData, Option<isize>), SnipletError> {
+            let img = st.pins.get_image(&pid)?;
+            let hwnd = st.pins.pins.lock().get(&pid).and_then(|p| p.hwnd);
+            Ok((img, hwnd))
+        }
+    })
+    .await??;
+
     let target_path = match path {
         Some(p) if !p.trim().is_empty() => PathBuf::from(p),
-        _ => pick_save_path(&app, format, "sniplet-pin")
+        _ if cfg.quick_save_without_dialog => {
+            unique_quick_save_path(Path::new(&cfg.default_save_dir), fmt)?
+        }
+        _ => {
+            let _topmost_guard = pin_hwnd.and_then(TopmostRestorer::lower);
+            let stem = default_timestamp_stem();
+            pick_save_path(
+                &app,
+                fmt,
+                &stem,
+                Some(Path::new(&cfg.default_save_dir)),
+            )
             .await?
-            .ok_or_else(|| SnipletError::Cancelled("save cancelled".into()))?,
+            .ok_or_else(|| SnipletError::Cancelled("save cancelled".into()))?
+        }
     };
-    capture::save_image(&img, &target_path, format)?;
-    Ok(target_path.to_string_lossy().into_owned())
+
+    let saved_str = target_path.to_string_lossy().into_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        save_image_with_quality(&img, &target_path, fmt, cfg.jpeg_quality)
+    })
+    .await??;
+
+    Ok(saved_str)
 }
 
 #[tauri::command]
@@ -672,46 +1159,90 @@ pub async fn start_scroll_capture(
     state: State<'_, AppState>,
     region: RectI32,
 ) -> Result<(), SnipletError> {
-    capture::ensure_per_monitor_v2_dpi();
-    let _ = hide_overlay_if_open(&app);
-    *state.last_stitched.lock() = None;
-    open_scroll_hud(&app, Some(region))?;
-    // Allow brief time for overlay hide & HUD placement before capturing first frame.
-    std::thread::sleep(Duration::from_millis(80));
-    state.scroll.start(region, StitchConfig::default())
-}
-
-#[tauri::command]
-pub async fn stop_scroll_capture(state: State<'_, AppState>) -> Result<ScrollCaptureStatus, SnipletError> {
-    let (stitched_img, stitch_res) = state.scroll.stop()?;
-    let preview_data_url = capture::encode_png_data_url(&stitched_img).ok();
-    let frames_captured = (stitch_res.frame_shifts.len() as u32).saturating_add(1);
-    *state.last_stitched.lock() = Some(LastStitchedResult {
-        image: stitched_img,
-        recorded: false,
-    });
-    Ok(ScrollCaptureStatus {
-        active: false,
-        frames_captured,
-        stitched_width: Some(stitch_res.width),
-        stitched_height: Some(stitch_res.height),
-        preview_data_url,
-        finished: true,
-        error: None,
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        capture::ensure_per_monitor_v2_dpi();
+        let _ = hide_overlay_if_open(&app);
+        *state.active_session.lock() = None;
+        *state.last_stitched.lock() = None;
+        open_scroll_hud(&app, Some(region))?;
+        std::thread::sleep(Duration::from_millis(80));
+        let cfg = state.settings.get();
+        let _ = state.scroll.start_with_options(
+            region,
+            cfg.scroll_frame_delay_ms,
+            cfg.scroll_max_frames as usize,
+        )?;
+        Ok(())
     })
+    .await?
 }
 
 #[tauri::command]
-pub fn get_scroll_capture_status(state: State<'_, AppState>) -> Result<ScrollCaptureStatus, SnipletError> {
-    let mut status = state.scroll.status();
-    if status.finished && status.preview_data_url.is_none() {
-        if let Some(ref stitched) = *state.last_stitched.lock() {
-            status.stitched_width = Some(stitched.image.width);
-            status.stitched_height = Some(stitched.image.height);
-            status.preview_data_url = capture::encode_png_data_url(&stitched.image).ok();
+pub async fn stop_scroll_capture(
+    state: State<'_, AppState>,
+) -> Result<ScrollCaptureStatus, SnipletError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || match state.scroll.stop() {
+        Ok((stitched_img, stitch_res)) => {
+            let preview_data_url = capture::encode_png_data_url_fast(&stitched_img).ok();
+            let frames_captured = (stitch_res.frame_shifts.len() as u32).saturating_add(1);
+            *state.last_stitched.lock() = Some(LastStitchedResult {
+                image: stitched_img,
+                frames_captured,
+                recorded: false,
+            });
+            Ok(ScrollCaptureStatus {
+                active: false,
+                frames_captured,
+                stitched_width: Some(stitch_res.width),
+                stitched_height: Some(stitch_res.height),
+                preview_data_url,
+                finished: true,
+                error: None,
+            })
         }
-    }
-    Ok(status)
+        Err(SnipletError::NotFound(msg)) => {
+            let cached = state.last_stitched.lock().clone();
+            if let Some(stitched) = cached {
+                let preview_data_url = capture::encode_png_data_url_fast(&stitched.image).ok();
+                Ok(ScrollCaptureStatus {
+                    active: false,
+                    frames_captured: stitched.frames_captured,
+                    stitched_width: Some(stitched.image.width),
+                    stitched_height: Some(stitched.image.height),
+                    preview_data_url,
+                    finished: true,
+                    error: None,
+                })
+            } else {
+                Err(SnipletError::NotFound(msg))
+            }
+        }
+        Err(other) => Err(other),
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn get_scroll_capture_status(
+    state: State<'_, AppState>,
+) -> Result<ScrollCaptureStatus, SnipletError> {
+    let state = state.inner().clone();
+    state.scroll_hud_ready.store(true, Ordering::SeqCst);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut status = state.scroll.status();
+        if status.finished && status.preview_data_url.is_none() {
+            let cached = state.last_stitched.lock().clone();
+            if let Some(stitched) = cached {
+                status.stitched_width = Some(stitched.image.width);
+                status.stitched_height = Some(stitched.image.height);
+                status.preview_data_url = capture::encode_png_data_url_fast(&stitched.image).ok();
+            }
+        }
+        Ok(status)
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -722,29 +1253,37 @@ pub async fn export_scroll_result(
     path: Option<String>,
     format: Option<ImageFormat>,
 ) -> Result<Option<String>, SnipletError> {
-    let has_cached = state.last_stitched.lock().is_some();
-    if !has_cached {
-        let status = state.scroll.status();
-        if status.active || status.finished {
-            let (stitched_img, _) = state.scroll.stop()?;
-            *state.last_stitched.lock() = Some(LastStitchedResult {
-                image: stitched_img,
-                recorded: false,
-            });
+    let state_clone = state.inner().clone();
+    let cfg = state_clone.settings.get();
+
+    let img = tauri::async_runtime::spawn_blocking({
+        let st = state_clone.clone();
+        move || -> Result<RgbaImageData, SnipletError> {
+            let has_cached = st.last_stitched.lock().is_some();
+            if !has_cached {
+                let status = st.scroll.status();
+                if status.active || status.finished {
+                    let (stitched_img, stitch_res) = st.scroll.stop()?;
+                    let frames_captured = (stitch_res.frame_shifts.len() as u32).saturating_add(1);
+                    *st.last_stitched.lock() = Some(LastStitchedResult {
+                        image: stitched_img,
+                        frames_captured,
+                        recorded: false,
+                    });
+                }
+            }
+            let guard = st.last_stitched.lock();
+            guard
+                .as_ref()
+                .map(|r| r.image.clone())
+                .ok_or_else(|| SnipletError::NotFound("no stitched scroll result available".into()))
         }
-    }
+    })
+    .await??;
 
-    let img = {
-        let guard = state.last_stitched.lock();
-        guard
-            .as_ref()
-            .map(|r| r.image.clone())
-            .ok_or_else(|| SnipletError::NotFound("no stitched scroll result available".into()))?
-    };
-
-    let record_scroll_once = || -> Result<(), SnipletError> {
+    let record_scroll_once = |st: &AppState, image: &RgbaImageData| -> Result<(), SnipletError> {
         let should_record = {
-            let mut guard = state.last_stitched.lock();
+            let mut guard = st.last_stitched.lock();
             if let Some(ref mut r) = *guard {
                 if !r.recorded {
                     r.recorded = true;
@@ -757,44 +1296,71 @@ pub async fn export_scroll_result(
             }
         };
         if should_record {
-            state.history.record(&img, CaptureSourceKind::Scroll)?;
+            st.history.record(image, CaptureSourceKind::Scroll)?;
         }
         Ok(())
     };
 
     match action.as_str() {
         "copy" => {
-            capture::copy_image_to_clipboard(&img)?;
-            record_scroll_once()?;
-            Ok(None)
+            tauri::async_runtime::spawn_blocking(move || {
+                capture::copy_image_to_clipboard(&img)?;
+                record_scroll_once(&state_clone, &img)?;
+                Ok(None)
+            })
+            .await?
         }
         "save" => {
-            let fmt = format.unwrap_or(ImageFormat::Png);
+            let fmt = format.unwrap_or(cfg.default_export_format);
             let target_path = match path {
                 Some(p) if !p.trim().is_empty() => PathBuf::from(p),
-                _ => pick_save_path(&app, fmt, "sniplet-scroll")
+                _ if cfg.quick_save_without_dialog => {
+                    unique_quick_save_path(Path::new(&cfg.default_save_dir), fmt)?
+                }
+                _ => {
+                    let stem = default_timestamp_stem();
+                    pick_save_path(
+                        &app,
+                        fmt,
+                        &stem,
+                        Some(Path::new(&cfg.default_save_dir)),
+                    )
                     .await?
-                    .ok_or_else(|| SnipletError::Cancelled("save cancelled".into()))?,
+                    .ok_or_else(|| SnipletError::Cancelled("save cancelled".into()))?
+                }
             };
-            capture::save_image(&img, &target_path, fmt)?;
-            record_scroll_once()?;
-            Ok(Some(target_path.to_string_lossy().into_owned()))
+            let saved_str = target_path.to_string_lossy().into_owned();
+            tauri::async_runtime::spawn_blocking(move || {
+                save_image_with_quality(&img, &target_path, fmt, cfg.jpeg_quality)?;
+                record_scroll_once(&state_clone, &img)?;
+                Ok(Some(saved_str))
+            })
+            .await?
         }
         "pin" => {
-            let w = img.width.min(900).max(120);
-            let h = ((img.height as f64) * (w as f64 / img.width.max(1) as f64))
-                .round()
-                .max(80.0)
-                .min(720.0) as u32;
-            let bounds = RectI32 {
-                x: 120,
-                y: 120,
-                width: w,
-                height: h,
-            };
-            let info = pin::create_pin_window(&app, &state.pins, img.clone(), bounds)?;
-            record_scroll_once()?;
-            Ok(Some(info.pin_id))
+            tauri::async_runtime::spawn_blocking(move || {
+                let w = img.width.min(900).max(120);
+                let h = ((img.height as f64) * (w as f64 / img.width.max(1) as f64))
+                    .round()
+                    .max(80.0)
+                    .min(720.0) as u32;
+                let bounds = RectI32 {
+                    x: 120,
+                    y: 120,
+                    width: w,
+                    height: h,
+                };
+                let info = pin::create_pin_window_with_opacity(
+                    &app,
+                    &state_clone.pins,
+                    img.clone(),
+                    bounds,
+                    cfg.pin_default_opacity,
+                )?;
+                record_scroll_once(&state_clone, &img)?;
+                Ok(Some(info.pin_id))
+            })
+            .await?
         }
         other => Err(SnipletError::InvalidArgument(format!(
             "unsupported scroll export action '{other}'"
@@ -803,8 +1369,11 @@ pub async fn export_scroll_result(
 }
 
 #[tauri::command]
-pub fn list_history(state: State<'_, AppState>) -> Result<Vec<HistoryEntryMeta>, SnipletError> {
-    Ok(state.history.list())
+pub async fn list_history(
+    state: State<'_, AppState>,
+) -> Result<Vec<HistoryEntryMeta>, SnipletError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || Ok(state.history.list())).await?
 }
 
 #[tauri::command]
@@ -812,14 +1381,47 @@ pub async fn get_history_image_data_url(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<String, SnipletError> {
-    let img = state.history.get_image(&id)?;
-    capture::encode_png_data_url(&img)
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(raw_png) = state.history.read_raw_png_bytes(&id)? {
+            let b64 = BASE64_STANDARD.encode(&raw_png);
+            return Ok(format!("data:image/png;base64,{b64}"));
+        }
+        let img = state.history.get_image(&id)?;
+        capture::encode_png_data_url_fast(&img)
+    })
+    .await?
 }
 
 #[tauri::command]
-pub fn copy_history_item(state: State<'_, AppState>, id: String) -> Result<(), SnipletError> {
-    let img = state.history.get_image(&id)?;
-    capture::copy_image_to_clipboard(&img)
+pub async fn get_history_thumbnail_data_url(
+    state: State<'_, AppState>,
+    id: String,
+    max_width: u32,
+    max_height: u32,
+) -> Result<String, SnipletError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mw = max_width.clamp(1, 2048);
+        let mh = max_height.clamp(1, 2048);
+        let img = state.history.get_image(&id)?;
+        let thumb = capture::downsample_rgba_fit(&img, mw, mh);
+        capture::encode_png_data_url_fast(&thumb)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn copy_history_item(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), SnipletError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let img = state.history.get_image(&id)?;
+        capture::copy_image_to_clipboard(&img)
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -828,17 +1430,44 @@ pub async fn save_history_item(
     state: State<'_, AppState>,
     id: String,
     path: Option<String>,
-    format: ImageFormat,
+    format: Option<ImageFormat>,
 ) -> Result<String, SnipletError> {
-    let img = state.history.get_image(&id)?;
+    let state_clone = state.inner().clone();
+    let cfg = state_clone.settings.get();
+    let fmt = format.unwrap_or(cfg.default_export_format);
+
+    let img = tauri::async_runtime::spawn_blocking({
+        let st = state_clone.clone();
+        let hid = id.clone();
+        move || st.history.get_image(&hid)
+    })
+    .await??;
+
     let target_path = match path {
         Some(p) if !p.trim().is_empty() => PathBuf::from(p),
-        _ => pick_save_path(&app, format, &format!("sniplet-{}", &id[..id.len().min(8)]))
+        _ if cfg.quick_save_without_dialog => {
+            unique_quick_save_path(Path::new(&cfg.default_save_dir), fmt)?
+        }
+        _ => {
+            let stem = default_timestamp_stem();
+            pick_save_path(
+                &app,
+                fmt,
+                &stem,
+                Some(Path::new(&cfg.default_save_dir)),
+            )
             .await?
-            .ok_or_else(|| SnipletError::Cancelled("save cancelled".into()))?,
+            .ok_or_else(|| SnipletError::Cancelled("save cancelled".into()))?
+        }
     };
-    capture::save_image(&img, &target_path, format)?;
-    Ok(target_path.to_string_lossy().into_owned())
+
+    let saved_str = target_path.to_string_lossy().into_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        save_image_with_quality(&img, &target_path, fmt, cfg.jpeg_quality)
+    })
+    .await??;
+
+    Ok(saved_str)
 }
 
 #[tauri::command]
@@ -847,14 +1476,19 @@ pub async fn pin_history_item(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<PinWindowInfo, SnipletError> {
-    let img = state.history.get_image(&id)?;
-    let bounds = RectI32 {
-        x: 160,
-        y: 120,
-        width: img.width.max(40),
-        height: img.height.max(40),
-    };
-    pin::create_pin_window(&app, &state.pins, img, bounds)
+    let state = state.inner().clone();
+    let default_opacity = state.settings.get().pin_default_opacity;
+    tauri::async_runtime::spawn_blocking(move || {
+        let img = state.history.get_image(&id)?;
+        let bounds = RectI32 {
+            x: 160,
+            y: 120,
+            width: img.width.max(40),
+            height: img.height.max(40),
+        };
+        pin::create_pin_window_with_opacity(&app, &state.pins, img, bounds, default_opacity)
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -863,78 +1497,111 @@ pub async fn open_history_for_annotation(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<CaptureSessionPayload, SnipletError> {
-    capture::ensure_per_monitor_v2_dpi();
-    let img = state.history.get_image(&id)?;
-    let screen_bounds = capture::virtual_screen_rect().unwrap_or(RectI32 {
-        x: 0,
-        y: 0,
-        width: 1920,
-        height: 1080,
-    });
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        capture::ensure_per_monitor_v2_dpi();
+        let img = state.history.get_image(&id)?;
+        let screen_bounds = capture::virtual_screen_rect().unwrap_or(RectI32 {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
 
-    let full_rect = RectI32 {
-        x: 0,
-        y: 0,
-        width: img.width,
-        height: img.height,
-    };
+        let full_rect = RectI32 {
+            x: 0,
+            y: 0,
+            width: img.width,
+            height: img.height,
+        };
 
-    let virtual_bounds = RectI32 {
-        x: screen_bounds.x + ((screen_bounds.width as i32 - img.width as i32) / 2).max(0),
-        y: screen_bounds.y + ((screen_bounds.height as i32 - img.height as i32) / 2).max(0),
-        width: img.width,
-        height: img.height,
-    };
+        let virtual_bounds = RectI32 {
+            x: screen_bounds.x + ((screen_bounds.width as i32 - img.width as i32) / 2).max(0),
+            y: screen_bounds.y + ((screen_bounds.height as i32 - img.height as i32) / 2).max(0),
+            width: img.width,
+            height: img.height,
+        };
 
-    let session = ActiveCaptureSession {
-        session_id: uuid::Uuid::new_v4().to_string(),
-        image: img,
-        virtual_bounds,
-        source: CaptureSourceKind::Region,
-        windows: Vec::new(),
-        initial_crop: Some(full_rect),
-        recorded: false,
-    };
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let session = ActiveCaptureSession {
+            session_id: session_id.clone(),
+            image: img,
+            virtual_bounds,
+            source: CaptureSourceKind::Region,
+            windows: Vec::new(),
+            initial_crop: Some(full_rect),
+            is_history: true,
+            recorded: false,
+            cached_data_url: None,
+        };
 
-    let payload = to_session_payload(&session)?;
-    *state.active_session.lock() = Some(session);
+        *state.active_session.lock() = Some(session);
+        let payload = encode_and_get_active_payload(&state, Some(&session_id))?
+            .ok_or_else(|| SnipletError::NotFound("no active capture session".into()))?;
 
-    open_overlay_window(&app, screen_bounds, Some("annotate"))?;
-    Ok(payload)
+        open_overlay_window(&app, screen_bounds, Some("annotate"))?;
+        Ok(payload)
+    })
+    .await?
 }
 
 #[tauri::command]
-pub fn delete_history_item(state: State<'_, AppState>, id: String) -> Result<(), SnipletError> {
-    state.history.delete(&id)
+pub async fn delete_history_item(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), SnipletError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.history.delete(&id)).await?
 }
 
 #[tauri::command]
 pub async fn open_scroll_capture_mode(app: AppHandle) -> Result<(), SnipletError> {
-    trigger_capture_and_open_overlay(&app, CaptureSourceKind::Scroll, Some("scroll"))
+    tauri::async_runtime::spawn_blocking(move || {
+        trigger_capture_and_open_overlay(&app, CaptureSourceKind::Scroll, Some("scroll"))
+    })
+    .await?
 }
 
 #[tauri::command]
 pub async fn trigger_region_capture_cmd(app: AppHandle) -> Result<(), SnipletError> {
-    trigger_capture_and_open_overlay(&app, CaptureSourceKind::Region, None)
+    tauri::async_runtime::spawn_blocking(move || {
+        trigger_capture_and_open_overlay(&app, CaptureSourceKind::Region, None)
+    })
+    .await?
 }
 
 #[tauri::command]
 pub async fn trigger_fullscreen_capture_cmd(app: AppHandle) -> Result<(), SnipletError> {
-    trigger_capture_and_open_overlay(&app, CaptureSourceKind::Fullscreen, Some("annotate"))
+    tauri::async_runtime::spawn_blocking(move || {
+        trigger_capture_and_open_overlay(&app, CaptureSourceKind::Fullscreen, Some("annotate"))
+    })
+    .await?
 }
 
 #[tauri::command]
-pub fn hide_overlay_cmd(app: AppHandle) -> Result<(), SnipletError> {
+pub async fn hide_overlay_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), SnipletError> {
     let _ = hide_overlay_if_open(&app);
+    *state.active_session.lock() = None;
     Ok(())
 }
 
 #[tauri::command]
-pub fn close_scroll_hud_cmd(app: AppHandle) -> Result<(), SnipletError> {
-    if let Some(w) = app.get_webview_window("scroll") {
-        let _ = w.hide();
-    }
-    Ok(())
+pub async fn close_scroll_hud_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), SnipletError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state.scroll.stop_if_active();
+        if let Some(w) = app.get_webview_window("scroll") {
+            let _ = w.hide();
+        }
+        Ok(())
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -944,8 +1611,79 @@ pub fn get_lifecycle_state(state: State<'_, AppState>) -> Result<LifecycleStatus
 
 #[tauri::command]
 pub async fn exit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), SnipletError> {
-    let _ = pin::close_all_pins(&app, &state.pins);
-    state.lifecycle.cleanup(Some(&app));
-    app.exit(0);
-    Ok(())
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = pin::close_all_pins(&app, &state.pins);
+        state.lifecycle.cleanup(Some(&app));
+        app.exit(0);
+        Ok(())
+    })
+    .await?
+}
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, SnipletError> {
+    Ok(state.settings.get())
+}
+
+#[tauri::command]
+pub async fn update_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<UpdateSettingsResponse, SnipletError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        apply_settings_change_blocking(&app, &state, settings)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn reset_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateSettingsResponse, SnipletError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        apply_settings_change_blocking(&app, &state, AppSettings::default())
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn pick_directory(
+    app: AppHandle,
+    initial_dir: Option<String>,
+) -> Result<Option<String>, SnipletError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut builder = app.dialog().file();
+
+    if let Some(dir_str) = initial_dir {
+        let trimmed = dir_str.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() {
+                builder = builder.set_directory(p);
+            }
+        }
+    }
+
+    builder.pick_folder(move |folder| {
+        let _ = tx.send(folder);
+    });
+
+    match rx.await {
+        Ok(Some(fp)) => {
+            let pb = fp.into_path().map_err(|e| {
+                SnipletError::IoError(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("invalid dialog folder path: {e}"),
+                ))
+            })?;
+            Ok(Some(pb.to_string_lossy().into_owned()))
+        }
+        Ok(None) => Ok(None),
+        Err(_) => Err(SnipletError::Cancelled("folder picker failed".into())),
+    }
 }

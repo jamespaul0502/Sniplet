@@ -3,7 +3,9 @@ import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   copyAnnotatedToClipboard,
   getActiveCaptureSession,
+  getSettings,
   hideOverlay,
+  listenEvent,
   pinAnnotatedImage,
   saveImageDialogOrPath,
   startCaptureSession,
@@ -17,6 +19,7 @@ import {
 } from '../lib/annotation-state';
 import type {
   AnnotationOp,
+  AppSettings,
   CaptureSessionPayload,
   ExportFormat,
   Point,
@@ -85,6 +88,9 @@ let isDrawingOp = false;
 let draftOp: AnnotationOp | null = null;
 let pendingTextPos: Point | null = null;
 let busy = false;
+let rafRenderId = 0;
+let unlistenSessionReady: (() => void) | null = null;
+let unlistenSettingsUpdated: (() => void) | null = null;
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
@@ -274,7 +280,50 @@ function renderScene() {
     ctx.restore();
   }
 
-  positionFloatingElements();
+  if (!isDrawingOp) {
+    positionFloatingElements();
+  }
+}
+
+function scheduleRender() {
+  if (rafRenderId !== 0) return;
+  rafRenderId = requestAnimationFrame(() => {
+    rafRenderId = 0;
+    renderScene();
+  });
+}
+
+function releaseSessionMemory() {
+  if (rafRenderId !== 0) {
+    cancelAnimationFrame(rafRenderId);
+    rafRenderId = 0;
+  }
+  isSelectingDrag = false;
+  isDrawingOp = false;
+  draftOp = null;
+  dragStart = null;
+  selection = null;
+  hoverWindowRect = null;
+  pendingTextPos = null;
+  textInputVisible.value = false;
+  selectionInfoVisible.value = false;
+  toolbarVisible.value = false;
+  scrollBarVisible.value = false;
+  if (baseImage) {
+    baseImage.onload = null;
+    baseImage.src = '';
+    baseImage = null;
+  }
+  payload = null;
+  annotationState.clear();
+  syncUndoRedo();
+  const canvas = canvasRef.value;
+  if (canvas) {
+    const ctx = canvas.getContext('2d');
+    ctx?.clearRect(0, 0, canvas.width, canvas.height);
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 function openInlineTextEditor(pt: Point) {
@@ -340,6 +389,7 @@ async function handleCopy() {
   busy = true;
   try {
     await copyAnnotatedToClipboard(params.sessionId, params.cropRect, params.ops);
+    releaseSessionMemory();
   } catch (err) {
     console.error('Copy failed:', err);
   } finally {
@@ -354,7 +404,16 @@ async function handleSave() {
   if (!params) return;
   busy = true;
   try {
-    await saveImageDialogOrPath(params.sessionId, params.cropRect, params.ops, null, exportFormat.value);
+    const saved = await saveImageDialogOrPath(
+      params.sessionId,
+      params.cropRect,
+      params.ops,
+      null,
+      exportFormat.value,
+    );
+    if (saved) {
+      releaseSessionMemory();
+    }
   } catch (err) {
     const e = err as TauriErrorLike | undefined;
     if (e?.code !== 'cancelled') {
@@ -381,6 +440,7 @@ async function handlePin() {
           height: selection.height,
         };
     await pinAnnotatedImage(params.sessionId, params.cropRect, params.ops, screenPos);
+    releaseSessionMemory();
   } catch (err) {
     console.error('Pin failed:', err);
   } finally {
@@ -399,6 +459,7 @@ async function handleStartScroll() {
       height: selection.height,
     };
     await startScrollCapture(screenRegion);
+    releaseSessionMemory();
   } catch (err) {
     console.error('Start scroll capture failed:', err);
   } finally {
@@ -408,6 +469,7 @@ async function handleStartScroll() {
 
 async function handleCancel() {
   commitInlineText(false);
+  releaseSessionMemory();
   try {
     await hideOverlay();
   } catch (err) {
@@ -528,13 +590,13 @@ function onPointerMove(e: PointerEvent) {
 
   if (phase.value === 'select' && !isSelectingDrag) {
     hoverWindowRect = findWindowAtCanvasPoint(pt);
-    renderScene();
+    scheduleRender();
     return;
   }
 
   if (isSelectingDrag && dragStart) {
     selection = clampRectToCanvas(normalizeRect(dragStart.x, dragStart.y, pt.x, pt.y));
-    renderScene();
+    scheduleRender();
     return;
   }
 
@@ -551,8 +613,25 @@ function onPointerMove(e: PointerEvent) {
     } else if (draftOp.kind === 'brush') {
       draftOp.points.push([pt.x, pt.y]);
     }
-    renderScene();
+    scheduleRender();
   }
+}
+
+function resetActiveDragState() {
+  if (!isSelectingDrag && !isDrawingOp && !draftOp) return;
+  isSelectingDrag = false;
+  isDrawingOp = false;
+  draftOp = null;
+  dragStart = null;
+  scheduleRender();
+}
+
+function onPointerCancel() {
+  resetActiveDragState();
+}
+
+function onWindowBlur() {
+  resetActiveDragState();
 }
 
 function onPointerUp(e: PointerEvent) {
@@ -658,29 +737,63 @@ function onWindowKeydown(e: KeyboardEvent) {
   }
 }
 
-async function initOverlay() {
-  const modeParam = new URLSearchParams(window.location.search).get('mode');
+async function syncExportFormatFromSettings() {
+  try {
+    const s = await getSettings();
+    if (
+      s?.default_export_format === 'png' ||
+      s?.default_export_format === 'jpeg' ||
+      s?.default_export_format === 'bmp'
+    ) {
+      exportFormat.value = s.default_export_format;
+    }
+  } catch {
+    // Ignore outside Tauri
+  }
+}
+
+async function initOverlay(modeOverride?: string | null) {
+  const modeParam =
+    modeOverride !== undefined
+      ? modeOverride
+      : new URLSearchParams(window.location.search).get('mode');
   isScrollMode.value = modeParam === 'scroll';
 
-  payload = await getActiveCaptureSession();
-  if (!payload) {
-    payload = await startCaptureSession(isScrollMode.value ? 'scroll' : 'region');
-  }
+  await syncExportFormatFromSettings();
 
-  isHistoryAnnotate.value =
-    modeParam === 'annotate' &&
-    Boolean(payload.initial_crop) &&
-    (!payload.windows || payload.windows.length === 0);
+  if (rafRenderId !== 0) {
+    cancelAnimationFrame(rafRenderId);
+    rafRenderId = 0;
+  }
+  isSelectingDrag = false;
+  isDrawingOp = false;
+  draftOp = null;
+  dragStart = null;
+  hoverWindowRect = null;
+  textInputVisible.value = false;
+
+  const nextPayload =
+    (await getActiveCaptureSession()) ??
+    (await startCaptureSession(isScrollMode.value ? 'scroll' : 'region'));
+
+  payload = nextPayload;
+  isHistoryAnnotate.value = Boolean(nextPayload.is_history);
 
   const canvas = canvasRef.value;
   if (canvas) {
-    canvas.width = payload.width;
-    canvas.height = payload.height;
+    canvas.width = nextPayload.width;
+    canvas.height = nextPayload.height;
   }
 
   annotationState.clear();
   syncUndoRedo();
   activeTool.value = 'rect';
+
+  if (baseImage) {
+    baseImage.onload = null;
+    baseImage.src = '';
+    baseImage = null;
+  }
 
   const img = new Image();
   img.onload = () => {
@@ -700,13 +813,36 @@ async function initOverlay() {
     }
     renderScene();
   };
-  img.src = payload.image_data_url;
+  img.src = nextPayload.image_data_url;
 }
 
-onMounted(() => {
+onMounted(async () => {
   window.addEventListener('keydown', onWindowKeydown);
   window.addEventListener('resize', positionFloatingElements);
-  initOverlay().catch((err) => {
+  window.addEventListener('blur', onWindowBlur);
+
+  try {
+    unlistenSessionReady = await listenEvent<{ mode?: string | null }>(
+      'sniplet://overlay-session-ready',
+      (ev) => {
+        initOverlay(ev?.mode ?? null).catch((err) => {
+          console.error('Overlay reload failed:', err);
+        });
+      },
+    );
+    unlistenSettingsUpdated = await listenEvent<AppSettings>(
+      'sniplet://settings-updated',
+      (updated) => {
+        if (updated?.default_export_format) {
+          exportFormat.value = updated.default_export_format;
+        }
+      },
+    );
+  } catch {
+    // Running outside Tauri host
+  }
+
+  initOverlay(undefined).catch((err) => {
     console.error('Overlay initialization failed:', err);
   });
 });
@@ -714,6 +850,16 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onWindowKeydown);
   window.removeEventListener('resize', positionFloatingElements);
+  window.removeEventListener('blur', onWindowBlur);
+  if (unlistenSessionReady) {
+    unlistenSessionReady();
+    unlistenSessionReady = null;
+  }
+  if (unlistenSettingsUpdated) {
+    unlistenSettingsUpdated();
+    unlistenSettingsUpdated = null;
+  }
+  releaseSessionMemory();
 });
 </script>
 
@@ -729,6 +875,7 @@ onBeforeUnmount(() => {
       @pointerdown="onPointerDown"
       @pointermove="onPointerMove"
       @pointerup="onPointerUp"
+      @pointercancel="onPointerCancel"
       @dblclick="onCanvasDblClick"
     />
     <div id="overlay-hint" class="overlay-hint">{{ hintText }}</div>

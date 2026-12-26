@@ -319,33 +319,61 @@ function applyBoxBlurCanvas(
   const y0 = Math.max(0, Math.floor(y));
   const x1 = Math.min(cw, Math.ceil(x + width));
   const y1 = Math.min(ch, Math.ceil(y + height));
-  const w = x1 - x0;
-  const h = y1 - y0;
-  if (w <= 0 || h <= 0 || !ctx.getImageData || !ctx.putImageData) return;
+  const bw = x1 - x0;
+  const bh = y1 - y0;
+  if (bw <= 0 || bh <= 0 || !ctx.getImageData || !ctx.putImageData) return;
 
-  const imgData = ctx.getImageData(x0, y0, w, h);
+  const imgData = ctx.getImageData(x0, y0, bw, bh);
   const src = imgData.data;
   const tmp = new Uint8ClampedArray(src.length);
-  const rad = Math.max(1, Math.min(24, Math.round(radius || 6)));
+  const r = Math.max(1, Math.round(Number.isFinite(radius) && radius > 0 ? radius : 6));
+  const effRx = Math.min(r, bw - 1);
+  const effRy = Math.min(r, bh - 1);
 
-  for (let py = 0; py < h; py++) {
-    for (let px = 0; px < w; px++) {
-      let sr = 0;
-      let sg = 0;
-      let sb = 0;
-      let sa = 0;
-      let cnt = 0;
-      const lx0 = Math.max(0, px - rad);
-      const lx1 = Math.min(w - 1, px + rad);
-      for (let kx = lx0; kx <= lx1; kx++) {
-        const idx = (py * w + kx) * 4;
+  // Horizontal separable pass: O(bw * bh) sliding-window running sums
+  for (let py = 0; py < bh; py++) {
+    const rowBase = py * bw;
+    let sr = 0;
+    let sg = 0;
+    let sb = 0;
+    let sa = 0;
+    let cnt = 0;
+
+    for (let kx = 0; kx <= effRx; kx++) {
+      const idx = (rowBase + kx) * 4;
+      sr += src[idx];
+      sg += src[idx + 1];
+      sb += src[idx + 2];
+      sa += src[idx + 3];
+      cnt++;
+    }
+
+    let outIdx = rowBase * 4;
+    tmp[outIdx] = Math.round(sr / cnt);
+    tmp[outIdx + 1] = Math.round(sg / cnt);
+    tmp[outIdx + 2] = Math.round(sb / cnt);
+    tmp[outIdx + 3] = Math.round(sa / cnt);
+
+    for (let px = 1; px < bw; px++) {
+      const addX = px + r;
+      if (addX < bw) {
+        const idx = (rowBase + addX) * 4;
         sr += src[idx];
         sg += src[idx + 1];
         sb += src[idx + 2];
         sa += src[idx + 3];
         cnt++;
       }
-      const outIdx = (py * w + px) * 4;
+      const removeX = px - r - 1;
+      if (removeX >= 0) {
+        const idx = (rowBase + removeX) * 4;
+        sr -= src[idx];
+        sg -= src[idx + 1];
+        sb -= src[idx + 2];
+        sa -= src[idx + 3];
+        cnt--;
+      }
+      outIdx = (rowBase + px) * 4;
       tmp[outIdx] = Math.round(sr / cnt);
       tmp[outIdx + 1] = Math.round(sg / cnt);
       tmp[outIdx + 2] = Math.round(sb / cnt);
@@ -353,24 +381,49 @@ function applyBoxBlurCanvas(
     }
   }
 
-  for (let py = 0; py < h; py++) {
-    for (let px = 0; px < w; px++) {
-      let sr = 0;
-      let sg = 0;
-      let sb = 0;
-      let sa = 0;
-      let cnt = 0;
-      const ly0 = Math.max(0, py - rad);
-      const ly1 = Math.min(h - 1, py + rad);
-      for (let ky = ly0; ky <= ly1; ky++) {
-        const idx = (ky * w + px) * 4;
+  // Vertical separable pass: O(bw * bh) sliding-window running sums
+  for (let px = 0; px < bw; px++) {
+    let sr = 0;
+    let sg = 0;
+    let sb = 0;
+    let sa = 0;
+    let cnt = 0;
+
+    for (let ky = 0; ky <= effRy; ky++) {
+      const idx = (ky * bw + px) * 4;
+      sr += tmp[idx];
+      sg += tmp[idx + 1];
+      sb += tmp[idx + 2];
+      sa += tmp[idx + 3];
+      cnt++;
+    }
+
+    let outIdx = px * 4;
+    src[outIdx] = Math.round(sr / cnt);
+    src[outIdx + 1] = Math.round(sg / cnt);
+    src[outIdx + 2] = Math.round(sb / cnt);
+    src[outIdx + 3] = Math.round(sa / cnt);
+
+    for (let py = 1; py < bh; py++) {
+      const addY = py + r;
+      if (addY < bh) {
+        const idx = (addY * bw + px) * 4;
         sr += tmp[idx];
         sg += tmp[idx + 1];
         sb += tmp[idx + 2];
         sa += tmp[idx + 3];
         cnt++;
       }
-      const outIdx = (py * w + px) * 4;
+      const removeY = py - r - 1;
+      if (removeY >= 0) {
+        const idx = (removeY * bw + px) * 4;
+        sr -= tmp[idx];
+        sg -= tmp[idx + 1];
+        sb -= tmp[idx + 2];
+        sa -= tmp[idx + 3];
+        cnt--;
+      }
+      outIdx = (py * bw + px) * 4;
       src[outIdx] = Math.round(sr / cnt);
       src[outIdx + 1] = Math.round(sg / cnt);
       src[outIdx + 2] = Math.round(sb / cnt);

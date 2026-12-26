@@ -764,16 +764,51 @@ impl ScrollCaptureManager {
     }
 
     pub fn start(&self, region: RectI32, config: StitchConfig) -> Result<(), SnipletError> {
+        self.start_inner(region, config, 220, 30)?;
+        Ok(())
+    }
+
+    pub fn start_with_options(
+        &self,
+        region: RectI32,
+        frame_delay_ms: u64,
+        max_frames: usize,
+    ) -> Result<ScrollCaptureStatus, SnipletError> {
+        let max_frames_u32 = u32::try_from(max_frames).unwrap_or(u32::MAX);
+        self.start_inner(region, StitchConfig::default(), frame_delay_ms, max_frames_u32)
+    }
+
+    fn start_inner(
+        &self,
+        region: RectI32,
+        config: StitchConfig,
+        frame_delay_ms: u64,
+        max_frames: u32,
+    ) -> Result<ScrollCaptureStatus, SnipletError> {
         let mut guard = self.job.lock();
         if let Some(ref existing) = *guard {
-            if existing.session.status().active {
-                return Err(SnipletError::InvalidArgument(
-                    "a scroll capture session is already active".into(),
-                ));
+            let st = existing.session.status();
+            let thread_running = existing
+                .join_handle
+                .as_ref()
+                .is_some_and(|h| !h.is_finished());
+            if st.active || (!st.finished && thread_running) {
+                return Err(SnipletError::AlreadyRunning);
             }
         }
 
-        let session = Arc::new(ScrollCaptureSession::new(region));
+        if let Some(mut previous) = guard.take() {
+            previous.stop_flag.store(true, Ordering::SeqCst);
+            if let Some(handle) = previous.join_handle.take() {
+                let _ = handle.join();
+            }
+        }
+
+        let session = Arc::new(ScrollCaptureSession::with_options(
+            region,
+            frame_delay_ms,
+            max_frames,
+        ));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let result: Arc<Mutex<Option<Result<(RgbaImageData, StitchResult), SnipletError>>>> =
             Arc::new(Mutex::new(None));
@@ -790,13 +825,24 @@ impl ScrollCaptureManager {
             })
             .map_err(|e| SnipletError::CaptureFailed(format!("failed to spawn scroll thread: {e}")))?;
 
+        let status = session.status();
         *guard = Some(ActiveScrollJob {
             session,
             stop_flag,
             result,
             join_handle: Some(handle),
         });
-        Ok(())
+        Ok(status)
+    }
+
+    pub fn stop_if_active(&self) {
+        let taken = self.job.lock().take();
+        if let Some(mut job) = taken {
+            job.stop_flag.store(true, Ordering::SeqCst);
+            if let Some(handle) = job.join_handle.take() {
+                let _ = handle.join();
+            }
+        }
     }
 
     pub fn status(&self) -> ScrollCaptureStatus {
@@ -832,6 +878,12 @@ impl ScrollCaptureManager {
             ))
         });
         res
+    }
+}
+
+impl Drop for ScrollCaptureManager {
+    fn drop(&mut self) {
+        self.stop_if_active();
     }
 }
 
