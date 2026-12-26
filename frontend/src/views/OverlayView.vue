@@ -258,14 +258,14 @@ function applySelectedOpUpdate(updater: (op: AnnotationOp) => AnnotationOp | nul
 }
 
 function onUpdateRect(patch: Partial<PerToolSettings['rect']>) {
-  patchToolSettings('rect', patch);
+  patchToolSettings('rect', { ...patch, filled: false });
   applySelectedOpUpdate((op) => {
     if (op.kind !== 'rect') return null;
     return {
       ...op,
       color: patch.color !== undefined ? hexToRgba(patch.color) : op.color,
       stroke_width: patch.strokeWidth !== undefined ? patch.strokeWidth : op.stroke_width,
-      filled: patch.filled !== undefined ? patch.filled : op.filled,
+      filled: false,
     };
   });
 }
@@ -1011,7 +1011,7 @@ function onPointerDown(e: PointerEvent) {
           height: 0,
           color: hexToRgba(cfg.rect.color),
           stroke_width: cfg.rect.strokeWidth,
-          filled: cfg.rect.filled,
+          filled: false,
         };
         break;
       case 'arrow':

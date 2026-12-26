@@ -5,7 +5,9 @@ use std::thread;
 use sniplet_lib::capture::{
     copy_image_to_clipboard, load_image, read_image_from_clipboard, save_image,
 };
-use sniplet_lib::scroll::{stitch_frames, ScrollCaptureSession};
+use sniplet_lib::scroll::{
+    compute_scroll_notches, stitch_frames, stitch_frames_resilient, ScrollCaptureSession,
+};
 use sniplet_lib::types::{ImageFormat, RectI32, RgbaImageData, SnipletError, StitchConfig};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -730,4 +732,61 @@ fn scroll_session_auto_stops_promptly_on_non_scrollable_static_region_without_er
         }
         Err(err) => panic!("unexpected error on static region auto-stop: {err:?}"),
     }
+}
+
+#[test]
+fn compute_scroll_notches_adapts_to_region_height_tiers() {
+    assert_eq!(compute_scroll_notches(120), 1);
+    assert_eq!(compute_scroll_notches(419), 1);
+    assert_eq!(compute_scroll_notches(420), 2);
+    assert_eq!(compute_scroll_notches(750), 2);
+    assert_eq!(compute_scroll_notches(751), 3);
+    assert_eq!(compute_scroll_notches(1150), 3);
+    assert_eq!(compute_scroll_notches(1151), 4);
+    assert_eq!(compute_scroll_notches(2160), 4);
+}
+
+#[test]
+fn resilient_stitch_recovers_valid_prefix_when_trailing_frame_overshoots_or_corrupts() {
+    let width = 240u32;
+    let frame_h = 200u32;
+    let top_static = 24u32;
+    let bottom_static = 20u32;
+    let reference = build_reference_long_canvas(width, 900);
+
+    let f0 = slice_viewport_frame(&reference, top_static, bottom_static, 0, frame_h);
+    let f1 = slice_viewport_frame(&reference, top_static, bottom_static, 60, frame_h);
+    let f2 = slice_viewport_frame(&reference, top_static, bottom_static, 120, frame_h);
+
+    // Overshot / corrupted trailing frame with zero overlap to f2
+    let mut f3_bad_px = vec![0u8; (width * frame_h * 4) as usize];
+    for y in 0..frame_h as usize {
+        for x in 0..width as usize {
+            let idx = (y * width as usize + x) * 4;
+            f3_bad_px[idx] = ((x * 53 + y * 97) & 0xFF) as u8;
+            f3_bad_px[idx + 1] = ((x * 11 + y * 71) & 0xFF) as u8;
+            f3_bad_px[idx + 2] = ((x * 37 + y * 19) & 0xFF) as u8;
+            f3_bad_px[idx + 3] = 255;
+        }
+    }
+    let f3_bad = RgbaImageData::new(width, frame_h, f3_bad_px).unwrap();
+
+    let cfg = StitchConfig::default();
+    // Strict stitch_frames rejects the bad trailing frame
+    assert!(stitch_frames(&[f0.clone(), f1.clone(), f2.clone(), f3_bad.clone()], &cfg).is_err());
+
+    // Resilient stitch cleanly preserves the valid stitched [f0, f1, f2] prefix
+    let (stitched, meta) =
+        stitch_frames_resilient(&[f0.clone(), f1.clone(), f2.clone(), f3_bad.clone()], &cfg)
+            .expect("resilient stitch must recover valid prefix");
+    assert_eq!(stitched.width, width);
+    assert_eq!(stitched.height, frame_h + 60 + 60);
+    assert_eq!(meta.frame_shifts, vec![60, 60]);
+
+    // Even if frame 0 -> frame 1 is completely unrelated, resilient stitch falls back to Frame 0 cleanly
+    let (fallback_img, fallback_meta) =
+        stitch_frames_resilient(&[f0.clone(), f3_bad], &cfg)
+            .expect("resilient stitch must fall back to Frame 0 rather than discarding capture");
+    assert_eq!(fallback_img, f0);
+    assert!(fallback_meta.frame_shifts.is_empty());
 }

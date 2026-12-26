@@ -4,10 +4,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    VK_ESCAPE,
 };
-use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetAncestor, GetWindowThreadProcessId, SetCursorPos, SetForegroundWindow, WindowFromPoint,
+    GA_ROOT,
+};
 
 use crate::capture::{capture_region, encode_png_data_url};
 use crate::types::{
@@ -916,15 +921,87 @@ fn frames_near_identical(a: &RgbaImageData, b: &RgbaImageData, scrollbar_margin:
     true
 }
 
-fn send_wheel_down(notches: i32) -> Result<(), SnipletError> {
-    let delta = (-120 * notches) as u32;
+pub fn compute_scroll_notches(region_height: u32) -> i32 {
+    if region_height < 420 {
+        1
+    } else if region_height <= 750 {
+        2
+    } else if region_height <= 1150 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Resilient stitch wrapper for live scroll captures: attempts full-sequence `stitch_frames`
+/// first, then skips corrupted/overshot frames or falls back to the longest valid stitched prefix
+/// (and at worst returns Frame 0 cleanly rather than discarding a valid capture).
+pub fn stitch_frames_resilient(
+    frames: &[RgbaImageData],
+    config: &StitchConfig,
+) -> Result<(RgbaImageData, StitchResult), SnipletError> {
+    if frames.is_empty() {
+        return Err(SnipletError::StitchFailed(
+            "cannot stitch empty frame list".into(),
+        ));
+    }
+    for (idx, f) in frames.iter().enumerate() {
+        validate_frame(f, idx)?;
+    }
+    let width = frames[0].width;
+    let height = frames[0].height;
+    for (idx, f) in frames.iter().enumerate().skip(1) {
+        if f.width != width || f.height != height {
+            return Err(SnipletError::StitchFailed(format!(
+                "frame {idx} dimensions {}x{} do not match frame 0 {}x{}",
+                f.width, f.height, width, height
+            )));
+        }
+    }
+
+    if frames.len() == 1 {
+        return stitch_frames(frames, config);
+    }
+
+    if let Ok(ok) = stitch_frames(frames, config) {
+        return Ok(ok);
+    }
+
+    // Pass 1: Filter out isolated corrupted/overshot frames while chaining valid consecutive pairs.
+    let mut filtered: Vec<RgbaImageData> = vec![frames[0].clone()];
+    for frame in frames.iter().skip(1) {
+        let pair = [filtered.last().unwrap().clone(), frame.clone()];
+        if let Ok((_, meta)) = stitch_frames(&pair, config) {
+            if meta.frame_shifts.first().copied().unwrap_or(0) > 0 {
+                filtered.push(frame.clone());
+            }
+        }
+    }
+    if filtered.len() >= 2 {
+        if let Ok(ok) = stitch_frames(&filtered, config) {
+            return Ok(ok);
+        }
+    }
+
+    // Pass 2: Longest valid prefix of original frames.
+    for end in (2..frames.len()).rev() {
+        if let Ok(ok) = stitch_frames(&frames[..end], config) {
+            return Ok(ok);
+        }
+    }
+
+    // Pass 3: Fallback cleanly to Frame 0 so the user never loses a captured screenshot.
+    stitch_frames(&frames[..1], config)
+}
+
+fn send_wheel_delta(delta: i32) -> Result<(), SnipletError> {
     let input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
                 dx: 0,
                 dy: 0,
-                mouseData: delta,
+                mouseData: delta as u32,
                 dwFlags: MOUSEEVENTF_WHEEL,
                 time: 0,
                 dwExtraInfo: 0,
@@ -940,9 +1017,65 @@ fn send_wheel_down(notches: i32) -> Result<(), SnipletError> {
     Ok(())
 }
 
-fn sleep_interruptible(duration: Duration, stop_flag: &AtomicBool) {
+fn send_wheel_down(notches: i32) -> Result<(), SnipletError> {
+    send_wheel_delta(-120 * notches)
+}
+
+fn send_wheel_up(notches: i32) -> Result<(), SnipletError> {
+    send_wheel_delta(120 * notches)
+}
+
+fn focus_window_at_point(x: i32, y: i32) {
+    unsafe {
+        let pt_hwnd = WindowFromPoint(POINT { x, y });
+        if pt_hwnd.is_invalid() {
+            return;
+        }
+        let root_hwnd = GetAncestor(pt_hwnd, GA_ROOT);
+        let target = if root_hwnd.is_invalid() {
+            pt_hwnd
+        } else {
+            root_hwnd
+        };
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(target, Some(&mut pid));
+        if pid != 0 && pid != std::process::id() {
+            let _ = SetForegroundWindow(target);
+            thread::sleep(Duration::from_millis(60));
+        }
+    }
+}
+
+fn is_escape_pressed() -> bool {
+    unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+fn check_esc_abort(
+    stop_flag: &AtomicBool,
+    enable_esc_abort: bool,
+    session_start: Instant,
+) -> bool {
+    if enable_esc_abort
+        && session_start.elapsed() >= Duration::from_millis(250)
+        && is_escape_pressed()
+    {
+        stop_flag.store(true, Ordering::SeqCst);
+        return true;
+    }
+    false
+}
+
+fn sleep_interruptible(
+    duration: Duration,
+    stop_flag: &AtomicBool,
+    enable_esc_abort: bool,
+    session_start: Instant,
+) {
     let deadline = Instant::now() + duration;
     while !stop_flag.load(Ordering::SeqCst) {
+        if check_esc_abort(stop_flag, enable_esc_abort, session_start) {
+            break;
+        }
         let now = Instant::now();
         if now >= deadline {
             break;
@@ -956,6 +1089,7 @@ pub struct ScrollCaptureSession {
     pub region: RectI32,
     pub frame_delay_ms: u64,
     pub max_frames: u32,
+    pub enable_esc_abort: bool,
     frames_captured: AtomicU32,
     status: Mutex<ScrollCaptureStatus>,
 }
@@ -966,10 +1100,20 @@ impl ScrollCaptureSession {
     }
 
     pub fn with_options(region: RectI32, frame_delay_ms: u64, max_frames: u32) -> Self {
+        Self::with_full_options(region, frame_delay_ms, max_frames, false)
+    }
+
+    pub fn with_full_options(
+        region: RectI32,
+        frame_delay_ms: u64,
+        max_frames: u32,
+        enable_esc_abort: bool,
+    ) -> Self {
         Self {
             region,
             frame_delay_ms,
             max_frames,
+            enable_esc_abort,
             frames_captured: AtomicU32::new(0),
             status: Mutex::new(ScrollCaptureStatus {
                 active: false,
@@ -1023,6 +1167,7 @@ impl ScrollCaptureSession {
             return Err(err);
         }
 
+        let session_start = Instant::now();
         self.frames_captured.store(0, Ordering::SeqCst);
         {
             let mut st = self.status.lock();
@@ -1040,6 +1185,8 @@ impl ScrollCaptureSession {
         unsafe {
             let _ = SetCursorPos(center_x, center_y);
         }
+        thread::sleep(Duration::from_millis(40));
+        focus_window_at_point(center_x, center_y);
 
         let first = match capture_region(self.region) {
             Ok(img) => img,
@@ -1056,10 +1203,17 @@ impl ScrollCaptureSession {
         self.frames_captured.store(1, Ordering::SeqCst);
         self.status.lock().frames_captured = 1;
 
+        let mut notches = compute_scroll_notches(self.region.height);
+        let effective_delay_ms = self.frame_delay_ms.max(260);
+        let mut retried_first_step = false;
         let mut consecutive_identical = 0u32;
 
         while !stop_flag.load(Ordering::SeqCst) && (frames.len() as u32) < self.max_frames {
-            if let Err(err) = send_wheel_down(3) {
+            if check_esc_abort(&stop_flag, self.enable_esc_abort, session_start) {
+                break;
+            }
+
+            if let Err(err) = send_wheel_down(notches) {
                 let mut st = self.status.lock();
                 st.active = false;
                 st.finished = true;
@@ -1067,7 +1221,12 @@ impl ScrollCaptureSession {
                 return Err(err);
             }
 
-            sleep_interruptible(Duration::from_millis(self.frame_delay_ms), &stop_flag);
+            sleep_interruptible(
+                Duration::from_millis(effective_delay_ms),
+                &stop_flag,
+                self.enable_esc_abort,
+                session_start,
+            );
             if stop_flag.load(Ordering::SeqCst) {
                 break;
             }
@@ -1094,16 +1253,36 @@ impl ScrollCaptureSession {
                 if consecutive_identical >= 2 {
                     break;
                 }
-            } else {
-                consecutive_identical = 0;
-                frames.push(next);
-                let count = frames.len() as u32;
-                self.frames_captured.store(count, Ordering::SeqCst);
-                self.status.lock().frames_captured = count;
+                continue;
             }
+
+            // If the very first wheel step used >1 notch and overshot Frame 0 with zero overlap,
+            // scroll back up and automatically retry with a gentler 1-notch step.
+            if frames.len() == 1 && notches > 1 && !retried_first_step {
+                let probe = [frames[0].clone(), next.clone()];
+                if stitch_frames(&probe, config).is_err() {
+                    retried_first_step = true;
+                    let prev_notches = notches;
+                    notches = 1;
+                    let _ = send_wheel_up(prev_notches);
+                    sleep_interruptible(
+                        Duration::from_millis(effective_delay_ms),
+                        &stop_flag,
+                        self.enable_esc_abort,
+                        session_start,
+                    );
+                    continue;
+                }
+            }
+
+            consecutive_identical = 0;
+            frames.push(next);
+            let count = frames.len() as u32;
+            self.frames_captured.store(count, Ordering::SeqCst);
+            self.status.lock().frames_captured = count;
         }
 
-        match stitch_frames(&frames, config) {
+        match stitch_frames_resilient(&frames, config) {
             Ok((stitched, stitch_result)) => {
                 let preview = encode_png_data_url(&stitched).ok();
                 let mut st = self.status.lock();
@@ -1130,12 +1309,12 @@ struct ActiveScrollJob {
     session: Arc<ScrollCaptureSession>,
     stop_flag: Arc<AtomicBool>,
     result: Arc<Mutex<Option<Result<(RgbaImageData, StitchResult), SnipletError>>>>,
-    join_handle: Option<JoinHandle<()>>,
+    join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 #[derive(Default)]
 pub struct ScrollCaptureManager {
-    job: Mutex<Option<ActiveScrollJob>>,
+    job: Mutex<Option<Arc<ActiveScrollJob>>>,
 }
 
 impl ScrollCaptureManager {
@@ -1144,7 +1323,7 @@ impl ScrollCaptureManager {
     }
 
     pub fn start(&self, region: RectI32, config: StitchConfig) -> Result<(), SnipletError> {
-        self.start_inner(region, config, 220, 30)?;
+        self.start_inner(region, config, 220, 30, false)?;
         Ok(())
     }
 
@@ -1154,8 +1333,24 @@ impl ScrollCaptureManager {
         frame_delay_ms: u64,
         max_frames: usize,
     ) -> Result<ScrollCaptureStatus, SnipletError> {
+        self.start_with_full_options(region, frame_delay_ms, max_frames, false)
+    }
+
+    pub fn start_with_full_options(
+        &self,
+        region: RectI32,
+        frame_delay_ms: u64,
+        max_frames: usize,
+        enable_esc_abort: bool,
+    ) -> Result<ScrollCaptureStatus, SnipletError> {
         let max_frames_u32 = u32::try_from(max_frames).unwrap_or(u32::MAX);
-        self.start_inner(region, StitchConfig::default(), frame_delay_ms, max_frames_u32)
+        self.start_inner(
+            region,
+            StitchConfig::default(),
+            frame_delay_ms,
+            max_frames_u32,
+            enable_esc_abort,
+        )
     }
 
     fn start_inner(
@@ -1164,12 +1359,14 @@ impl ScrollCaptureManager {
         config: StitchConfig,
         frame_delay_ms: u64,
         max_frames: u32,
+        enable_esc_abort: bool,
     ) -> Result<ScrollCaptureStatus, SnipletError> {
         let mut guard = self.job.lock();
         if let Some(ref existing) = *guard {
             let st = existing.session.status();
             let thread_running = existing
                 .join_handle
+                .lock()
                 .as_ref()
                 .is_some_and(|h| !h.is_finished());
             if st.active || (!st.finished && thread_running) {
@@ -1177,18 +1374,22 @@ impl ScrollCaptureManager {
             }
         }
 
-        if let Some(mut previous) = guard.take() {
+        if let Some(previous) = guard.take() {
             previous.stop_flag.store(true, Ordering::SeqCst);
-            if let Some(handle) = previous.join_handle.take() {
+            if let Some(handle) = previous.join_handle.lock().take() {
                 let _ = handle.join();
             }
         }
 
-        let session = Arc::new(ScrollCaptureSession::with_options(
+        let session = Arc::new(ScrollCaptureSession::with_full_options(
             region,
             frame_delay_ms,
             max_frames,
+            enable_esc_abort,
         ));
+        // Mark active immediately so concurrent status checks observe active=true without race.
+        session.status.lock().active = true;
+
         let stop_flag = Arc::new(AtomicBool::new(false));
         let result: Arc<Mutex<Option<Result<(RgbaImageData, StitchResult), SnipletError>>>> =
             Arc::new(Mutex::new(None));
@@ -1203,23 +1404,26 @@ impl ScrollCaptureManager {
                 let res = s_clone.run_blocking(f_clone, &config);
                 *r_clone.lock() = Some(res);
             })
-            .map_err(|e| SnipletError::CaptureFailed(format!("failed to spawn scroll thread: {e}")))?;
+            .map_err(|e| {
+                session.status.lock().active = false;
+                SnipletError::CaptureFailed(format!("failed to spawn scroll thread: {e}"))
+            })?;
 
         let status = session.status();
-        *guard = Some(ActiveScrollJob {
+        *guard = Some(Arc::new(ActiveScrollJob {
             session,
             stop_flag,
             result,
-            join_handle: Some(handle),
-        });
+            join_handle: Mutex::new(Some(handle)),
+        }));
         Ok(status)
     }
 
     pub fn stop_if_active(&self) {
         let taken = self.job.lock().take();
-        if let Some(mut job) = taken {
+        if let Some(job) = taken {
             job.stop_flag.store(true, Ordering::SeqCst);
-            if let Some(handle) = job.join_handle.take() {
+            if let Some(handle) = job.join_handle.lock().take() {
                 let _ = handle.join();
             }
         }
@@ -1241,15 +1445,42 @@ impl ScrollCaptureManager {
         }
     }
 
+    /// Waits for the active scroll capture thread to finish naturally (bottom auto-stop,
+    /// `Esc` press, or `max_frames`) WITHOUT prematurely setting `stop_flag`, then returns
+    /// the stitched result.
+    pub fn wait_and_take(&self) -> Result<(RgbaImageData, StitchResult), SnipletError> {
+        let job = self
+            .job
+            .lock()
+            .clone()
+            .ok_or_else(|| SnipletError::NotFound("no scroll capture session active".into()))?;
+
+        if let Some(handle) = job.join_handle.lock().take() {
+            let _ = handle.join();
+        }
+
+        let res = job.result.lock().take().unwrap_or_else(|| {
+            Err(SnipletError::CaptureFailed(
+                "scroll session produced no result".into(),
+            ))
+        });
+
+        let mut guard = self.job.lock();
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &job)) {
+            *guard = None;
+        }
+        res
+    }
+
     pub fn stop(&self) -> Result<(RgbaImageData, StitchResult), SnipletError> {
-        let mut job = self
+        let job = self
             .job
             .lock()
             .take()
             .ok_or_else(|| SnipletError::NotFound("no scroll capture session active".into()))?;
 
         job.stop_flag.store(true, Ordering::SeqCst);
-        if let Some(handle) = job.join_handle.take() {
+        if let Some(handle) = job.join_handle.lock().take() {
             let _ = handle.join();
         }
         let res = job.result.lock().take().unwrap_or_else(|| {

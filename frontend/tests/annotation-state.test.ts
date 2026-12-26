@@ -790,7 +790,7 @@ describe('annotation-state', () => {
     expect(getMaskShape({ kind: 'mosaic', x: 20, y: 20, width: 60, height: 60, block_size: 8, shape: 'circle' })).toBe('circle');
   });
 
-  it('per-tool independent settings in tool-settings.ts isolate each tool cleanly and clamp invalid values', () => {
+  it('per-tool independent settings in tool-settings.ts isolate each tool cleanly, default rect to hollow 2px red, and clamp invalid values', () => {
     expect(APPLE_PALETTE.length).toBe(8);
     expect(STROKE_PRESETS).toEqual([2, 4, 8]);
     expect(MASK_BRUSH_PRESETS).toEqual([16, 28, 46]);
@@ -798,8 +798,10 @@ describe('annotation-state', () => {
 
     const a = createDefaultToolSettings();
     const b = createDefaultToolSettings();
+    expect(a.rect).toEqual({ color: '#ff3b30', strokeWidth: 2, filled: false });
+
     a.rect.color = '#007aff';
-    a.rect.filled = true;
+    a.rect.strokeWidth = 8;
     a.arrow.strokeWidth = 8;
     a.mosaic.shape = 'rect';
     a.blur.shape = 'ellipse';
@@ -810,16 +812,16 @@ describe('annotation-state', () => {
     expect(a.text.color).toBe('#ff3b30');
     expect(a.mosaic.shape).toBe('rect');
     expect(a.blur.shape).toBe('ellipse');
-    expect(b.rect.color).toBe('#ff3b30');
-    expect(b.rect.filled).toBe(false);
+    expect(b.rect).toEqual({ color: '#ff3b30', strokeWidth: 2, filled: false });
     expect(b.mosaic.shape).toBe('circle');
 
+    // normalizeToolSettings always enforces rect.filled = false even when legacy JSON had filled: true
     const normalized = normalizeToolSettings({
       rect: { color: 'bad', strokeWidth: 99, filled: true },
       mosaic: { shape: 'brush' as unknown as 'circle', brushSize: 2, blockSize: 200 },
       blur: { shape: 'ellipse', brushSize: 46, radius: 0 },
     });
-    expect(normalized.rect).toEqual({ color: '#ff3b30', strokeWidth: 24, filled: true });
+    expect(normalized.rect).toEqual({ color: '#ff3b30', strokeWidth: 24, filled: false });
     expect(normalized.mosaic).toEqual({ shape: 'circle', brushSize: 8, blockSize: 32 });
     expect(normalized.blur).toEqual({ shape: 'ellipse', brushSize: 46, radius: 2 });
   });

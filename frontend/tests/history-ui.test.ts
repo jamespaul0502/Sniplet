@@ -24,7 +24,6 @@ import {
   resolvePreviewIdAfterDelete,
   stepLightboxZoom,
 } from '../src/views/PreviewView.vue';
-import { formatFriendlyScrollError, shouldAutoHandoffScroll } from '../src/views/ScrollView.vue';
 import type { HistoryEntry } from '../src/types/sniplet';
 
 function makeEntries(total: number): HistoryEntry[] {
@@ -187,68 +186,5 @@ describe('unified preview & annotate window, theme & titlebar helpers', () => {
     expect(formatHotkeyStatusSummary('', '', true, false)).toBe('快捷键未绑定');
     expect(formatHotkeyStatusSummary('F1', 'F2', false, false)).toBe('F1 截图 · F2 历史 未注册');
     expect(formatHotkeyStatusSummary('F1', 'F2', true, true)).toBe('F1 截图 · F2 历史 (备选)');
-  });
-});
-
-describe('scroll HUD error formatting & auto-handoff', () => {
-  it('shouldAutoHandoffScroll triggers once when capture finishes without error', () => {
-    expect(
-      shouldAutoHandoffScroll(
-        { active: false, finished: true, frames_captured: 4, error: null },
-        false,
-        false,
-      ),
-    ).toBe(true);
-    expect(
-      shouldAutoHandoffScroll(
-        { active: true, finished: false, frames_captured: 2, error: null },
-        false,
-        false,
-      ),
-    ).toBe(false);
-    expect(
-      shouldAutoHandoffScroll(
-        { active: false, finished: true, frames_captured: 2, error: 'stitch failed' },
-        false,
-        false,
-      ),
-    ).toBe(false);
-    expect(
-      shouldAutoHandoffScroll(
-        { active: false, finished: true, frames_captured: 4, error: null },
-        true,
-        false,
-      ),
-    ).toBe(false);
-    expect(
-      shouldAutoHandoffScroll(
-        { active: false, finished: true, frames_captured: 4, error: null },
-        false,
-        true,
-      ),
-    ).toBe(false);
-    expect(shouldAutoHandoffScroll(null, false, false)).toBe(false);
-  });
-
-  it('formatFriendlyScrollError translates technical stitch and state errors to Chinese', () => {
-    expect(
-      formatFriendlyScrollError(
-        'scroll stitch failed: failed to find confident overlap between frame 0 and frame 1',
-      ),
-    ).toContain('未找到有效的滚动重叠区域');
-
-    expect(formatFriendlyScrollError({ code: 'not_found', message: 'no active scroll' })).toContain(
-      '当前没有可导出的滚动截图',
-    );
-
-    expect(formatFriendlyScrollError({ code: 'cancelled', message: 'cancelled' })).toBe(
-      '已取消操作',
-    );
-
-    expect(formatFriendlyScrollError('invalid region bounds')).toContain('截图选区无效');
-    expect(formatFriendlyScrollError('错误: 权限不足')).toBe('权限不足');
-    expect(formatFriendlyScrollError('unknown transport timeout')).toBe(
-      '滚动截图失败：unknown transport timeout',
-    );
   });
 });

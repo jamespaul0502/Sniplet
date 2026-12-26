@@ -317,8 +317,8 @@ function isLightColor(hex: string): boolean {
         </button>
         <button
           :id="withOverlayIds ? 'btn-cancel' : undefined"
-          class="toolbar-icon-btn toolbar-close-btn"
-          :class="{ 'toolbar-close-pill': showCloseText }"
+          class="toolbar-close-btn"
+          :class="showCloseText ? 'toolbar-close-pill' : 'toolbar-icon-btn'"
           type="button"
           :title="`${closeLabel} (Esc)`"
           :aria-label="closeLabel"
@@ -338,7 +338,7 @@ function isLightColor(hex: string): boolean {
       role="group"
       aria-label="工具属性设置"
     >
-      <!-- Rect / Arrow / Brush: 3-dot stroke presets (+ fill toggle for rect) + 8 color dots -->
+      <!-- Rect / Arrow / Brush: 3-dot stroke presets + 8 color dots -->
       <template v-if="activeTool === 'rect' || activeTool === 'arrow' || activeTool === 'brush'">
         <div class="size-dot-group" role="group" aria-label="线宽">
           <button
@@ -356,23 +356,6 @@ function isLightColor(hex: string): boolean {
             <span class="size-dot" :class="DOT_CLASSES[idx]" />
           </button>
         </div>
-
-        <template v-if="activeTool === 'rect'">
-          <span class="toolbar-sep" />
-          <button
-            class="toolbar-icon-btn fill-toggle-btn"
-            :class="{ active: toolSettings.rect.filled }"
-            data-rect-fill-toggle
-            type="button"
-            :disabled="busy"
-            :title="toolSettings.rect.filled ? '实心矩形（点击切换空心）' : '空心矩形（点击切换实心）'"
-            :aria-label="toolSettings.rect.filled ? '实心矩形' : '空心矩形'"
-            :aria-pressed="toolSettings.rect.filled"
-            @click="emit('update-rect', { filled: !toolSettings.rect.filled })"
-          >
-            <AppleIcon :name="toolSettings.rect.filled ? 'rect-filled' : 'rect'" :size="15" />
-          </button>
-        </template>
 
         <span class="toolbar-sep" />
 

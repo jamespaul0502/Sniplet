@@ -240,10 +240,6 @@ pub fn run() {
                             api.prevent_close();
                             let _ = window.hide();
                             *state_win.active_session.lock() = None;
-                        } else if label == "scroll" {
-                            api.prevent_close();
-                            state_win.scroll.stop_if_active();
-                            let _ = window.hide();
                         } else if label == "tray-menu" {
                             api.prevent_close();
                             let _ = window.hide();
@@ -260,8 +256,6 @@ pub fn run() {
                 WindowEvent::Destroyed => {
                     if label == "overlay" {
                         state_win.overlay_ready.store(false, Ordering::SeqCst);
-                    } else if label == "scroll" {
-                        state_win.scroll_hud_ready.store(false, Ordering::SeqCst);
                     }
                 }
                 _ => {}

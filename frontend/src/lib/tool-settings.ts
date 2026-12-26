@@ -1,6 +1,6 @@
 import type { BrushTipShape } from '../types/sniplet';
 
-export const TOOL_SETTINGS_STORAGE_KEY = 'sniplet_tool_settings_v1';
+export const TOOL_SETTINGS_STORAGE_KEY = 'sniplet_tool_settings_v2';
 
 export interface PaletteColor {
   hex: string;
@@ -89,7 +89,7 @@ export function normalizeBrushTipShape(val: unknown, fallback: BrushTipShape): B
 
 export function createDefaultToolSettings(): PerToolSettings {
   return {
-    rect: { color: '#ff3b30', strokeWidth: 4, filled: false },
+    rect: { color: '#ff3b30', strokeWidth: 2, filled: false },
     arrow: { color: '#ff3b30', strokeWidth: 4 },
     brush: { color: '#ff3b30', strokeWidth: 4 },
     text: { color: '#ff3b30', fontSize: 24 },
@@ -105,7 +105,7 @@ export function normalizeToolSettings(raw?: Partial<PerToolSettings> | null): Pe
     rect: {
       color: normalizeColor(raw.rect?.color, d.rect.color),
       strokeWidth: clampInt(raw.rect?.strokeWidth, d.rect.strokeWidth, 1, 24),
-      filled: typeof raw.rect?.filled === 'boolean' ? raw.rect.filled : d.rect.filled,
+      filled: false,
     },
     arrow: {
       color: normalizeColor(raw.arrow?.color, d.arrow.color),

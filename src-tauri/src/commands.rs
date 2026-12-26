@@ -17,9 +17,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, HWND_NOTOPMOST,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
-    WDA_EXCLUDEFROMCAPTURE,
+    SetForegroundWindow, SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW,
 };
 
 use crate::annotate;
@@ -73,7 +72,7 @@ pub struct AppState {
     pub capture_in_flight: Arc<Mutex<()>>,
     pub overlay_ready: Arc<AtomicBool>,
     pub overlay_bounds: Arc<Mutex<Option<RectI32>>>,
-    pub scroll_hud_ready: Arc<AtomicBool>,
+    pub scroll_runner_active: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -98,7 +97,7 @@ impl AppState {
             capture_in_flight: Arc::new(Mutex::new(())),
             overlay_ready: Arc::new(AtomicBool::new(false)),
             overlay_bounds: Arc::new(Mutex::new(None)),
-            scroll_hud_ready: Arc::new(AtomicBool::new(false)),
+            scroll_runner_active: Arc::new(AtomicBool::new(false)),
         })
     }
 }
@@ -194,17 +193,6 @@ pub(crate) fn show_main_window_clean(window: &tauri::WebviewWindow) {
         }
     }
     let _ = window.set_focus();
-}
-
-fn exclude_window_from_capture(window: &tauri::WebviewWindow) {
-    if let Ok(hwnd) = window.hwnd() {
-        unsafe {
-            let _ = SetWindowDisplayAffinity(
-                HWND(hwnd.0 as *mut c_void),
-                WDA_EXCLUDEFROMCAPTURE,
-            );
-        }
-    }
 }
 
 fn build_session_payload_from_parts(
@@ -506,224 +494,6 @@ pub fn open_overlay_window(
         .build()?;
 
     position_overlay_on_monitor(&window, clamped_bounds, false)?;
-    Ok(())
-}
-
-fn compute_scroll_hud_bounds_for_work_area(
-    region: RectI32,
-    work: RectI32,
-    scale_factor: f64,
-) -> RectI32 {
-    let scale = scale_factor.clamp(0.75, 4.0);
-    let margin = (12.0 * scale).round().max(8.0) as i32;
-    let margin_double = (margin as u32).saturating_mul(2);
-
-    let desired_w = (380.0 * scale).round() as u32;
-    let desired_h = (150.0 * scale).round() as u32;
-
-    let max_w = work.width.saturating_sub(margin_double).max(work.width.min(280));
-    let max_h = work.height.saturating_sub(margin_double).max(work.height.min(130));
-
-    let hud_w = desired_w.min(max_w).max(1);
-    let hud_h = desired_h.min(max_h).max(1);
-
-    let work_left = work.x + margin;
-    let work_top = work.y + margin;
-    let work_right = work.x + work.width as i32 - margin;
-    let work_bottom = work.y + work.height as i32 - margin;
-
-    let max_x = (work_right - hud_w as i32).max(work_left);
-    let max_y = (work_bottom - hud_h as i32).max(work_top);
-    let gap = (12.0 * scale).round() as i32;
-
-    let preferred_x = (region.x + (region.width as i32 - hud_w as i32) / 2)
-        .clamp(work_left, max_x);
-    let below_y = region.y + region.height as i32 + gap;
-    let above_y = region.y - hud_h as i32 - gap;
-    let right_x = region.x + region.width as i32 + gap;
-    let left_x = region.x - hud_w as i32 - gap;
-
-    let (chosen_x, chosen_y) = if below_y + hud_h as i32 <= work_bottom {
-        (preferred_x, below_y.clamp(work_top, max_y))
-    } else if above_y >= work_top {
-        (preferred_x, above_y.clamp(work_top, max_y))
-    } else if right_x + hud_w as i32 <= work_right {
-        (
-            right_x.clamp(work_left, max_x),
-            region.y.clamp(work_top, max_y),
-        )
-    } else if left_x >= work_left {
-        (
-            left_x.clamp(work_left, max_x),
-            region.y.clamp(work_top, max_y),
-        )
-    } else {
-        let fallback_y = max_y;
-        let center_x = region.x + (region.width as i32) / 2;
-        let fallback_x = if preferred_x <= center_x && preferred_x + hud_w as i32 >= center_x {
-            let offset = (40.0 * scale).round() as i32;
-            let right_try = center_x + offset;
-            if right_try + hud_w as i32 <= work_right {
-                right_try.clamp(work_left, max_x)
-            } else {
-                (center_x - hud_w as i32 - offset).clamp(work_left, max_x)
-            }
-        } else {
-            preferred_x
-        };
-        (fallback_x, fallback_y)
-    };
-
-    RectI32 {
-        x: chosen_x,
-        y: chosen_y,
-        width: hud_w,
-        height: hud_h,
-    }
-}
-
-fn compute_scroll_hud_bounds(region: RectI32) -> RectI32 {
-    let (work, scale) = match capture::monitor_for_rect(region) {
-        Some(mon) if mon.work_area.width > 0 && mon.work_area.height > 0 => {
-            (mon.work_area, mon.scale_factor)
-        }
-        Some(mon) if mon.rect.width > 0 && mon.rect.height > 0 => {
-            (mon.rect, mon.scale_factor)
-        }
-        _ => {
-            let fallback = capture::virtual_screen_rect().unwrap_or(RectI32 {
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-            });
-            let safe = if fallback.width == 0 || fallback.height == 0 {
-                RectI32 {
-                    x: 0,
-                    y: 0,
-                    width: 1920,
-                    height: 1080,
-                }
-            } else {
-                fallback
-            };
-            (safe, 1.0)
-        }
-    };
-
-    compute_scroll_hud_bounds_for_work_area(region, work, scale)
-}
-
-fn show_scroll_hud_noactivate(window: &tauri::WebviewWindow, bounds: RectI32) {
-    set_dwm_transitions_disabled(window, true);
-    apply_win11_rounded_corners(window);
-    exclude_window_from_capture(window);
-    if let Ok(hwnd) = window.hwnd() {
-        let hwnd = HWND(hwnd.0 as *mut c_void);
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                bounds.x,
-                bounds.y,
-                bounds.width as i32,
-                bounds.height as i32,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
-    }
-}
-
-pub fn open_scroll_hud(app: &AppHandle, region: Option<RectI32>) -> Result<(), SnipletError> {
-    let bounds = match region {
-        Some(r) => compute_scroll_hud_bounds(r),
-        None => {
-            let monitors = capture::enumerate_monitors();
-            let target_mon = capture::current_cursor_pos()
-                .and_then(|pt| capture::monitor_index_for_point(&monitors, pt))
-                .and_then(|idx| monitors.get(idx).copied())
-                .or_else(|| monitors.iter().find(|m| m.is_primary).copied())
-                .or_else(|| monitors.first().copied());
-            match target_mon {
-                Some(mon) => {
-                    let scale = mon.scale_factor.clamp(0.75, 4.0);
-                    let w = ((380.0 * scale).round() as u32)
-                        .min(mon.work_area.width.saturating_sub(24).max(280));
-                    let h = ((150.0 * scale).round() as u32)
-                        .min(mon.work_area.height.saturating_sub(24).max(130));
-                    RectI32 {
-                        x: mon.work_area.x + ((mon.work_area.width as i32 - w as i32) / 2).max(12),
-                        y: mon.work_area.y + 80,
-                        width: w,
-                        height: h,
-                    }
-                }
-                None => RectI32 {
-                    x: 120,
-                    y: 120,
-                    width: 380,
-                    height: 150,
-                },
-            }
-        }
-    };
-
-    let url_str = match region {
-        Some(r) => format!(
-            "scroll.html?x={}&y={}&w={}&h={}",
-            r.x, r.y, r.width, r.height
-        ),
-        None => "scroll.html".to_string(),
-    };
-
-    if let Some(window) = app.get_webview_window("scroll") {
-        let is_ready = app.state::<AppState>().scroll_hud_ready.load(Ordering::SeqCst);
-        exclude_window_from_capture(&window);
-        window.set_position(Position::Physical(PhysicalPosition::new(bounds.x, bounds.y)))?;
-        window.set_size(Size::Physical(PhysicalSize::new(
-            bounds.width,
-            bounds.height,
-        )))?;
-        window.set_ignore_cursor_events(false)?;
-
-        if is_ready {
-            show_scroll_hud_noactivate(&window, bounds);
-            if let Some(r) = region {
-                let _ = app.emit_to("scroll", "sniplet://scroll-hud-region", r);
-            }
-            return Ok(());
-        }
-
-        let _ = window.hide();
-        let target_js = format!(
-            "window.location.replace({});",
-            serde_json::to_string(&url_str)?
-        );
-        window.eval(&target_js)?;
-        std::thread::sleep(Duration::from_millis(35));
-        show_scroll_hud_noactivate(&window, bounds);
-        return Ok(());
-    }
-
-    let window = WebviewWindowBuilder::new(app, "scroll", WebviewUrl::App(url_str.into()))
-        .title("Sniplet Scroll Capture")
-        .visible(false)
-        .focused(false)
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(true)
-        .build()?;
-
-    exclude_window_from_capture(&window);
-    apply_win11_rounded_corners(&window);
-    window.set_position(Position::Physical(PhysicalPosition::new(bounds.x, bounds.y)))?;
-    window.set_size(Size::Physical(PhysicalSize::new(
-        bounds.width,
-        bounds.height,
-    )))?;
-    show_scroll_hud_noactivate(&window, bounds);
     Ok(())
 }
 
@@ -1549,6 +1319,14 @@ pub async fn save_pin_image(
     Ok(saved_str)
 }
 
+struct ScrollRunnerGuard(Arc<AtomicBool>);
+
+impl Drop for ScrollRunnerGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 #[tauri::command]
 pub async fn start_scroll_capture(
     app: AppHandle,
@@ -1556,27 +1334,100 @@ pub async fn start_scroll_capture(
     region: RectI32,
 ) -> Result<(), SnipletError> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        capture::ensure_per_monitor_v2_dpi();
-        let hid_overlay = hide_overlay_if_open(&app);
-        if hid_overlay {
-            unsafe {
-                let _ = DwmFlush();
+    if state.scroll.status().active || state.scroll_runner_active.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let runner_guard = ScrollRunnerGuard(Arc::clone(&state.scroll_runner_active));
+
+    // Hide overlay cleanly before returning so screen is unobstructed before Frame 0.
+    tauri::async_runtime::spawn_blocking({
+        let app_hide = app.clone();
+        let state_hide = state.clone();
+        move || {
+            capture::ensure_per_monitor_v2_dpi();
+            let _ = hide_tray_menu_if_open(&app_hide);
+            let hid_overlay = hide_overlay_if_open(&app_hide);
+            *state_hide.active_session.lock() = None;
+            *state_hide.last_stitched.lock() = None;
+            if hid_overlay {
+                unsafe {
+                    let _ = DwmFlush();
+                    let _ = DwmFlush();
+                }
             }
         }
-        *state.active_session.lock() = None;
-        *state.last_stitched.lock() = None;
-        open_scroll_hud(&app, Some(region))?;
-        std::thread::sleep(Duration::from_millis(60));
-        let cfg = state.settings.get();
-        let _ = state.scroll.start_with_options(
-            region,
-            cfg.scroll_frame_delay_ms,
-            cfg.scroll_max_frames as usize,
-        )?;
-        Ok(())
     })
-    .await?
+    .await?;
+
+    let cfg = state.settings.get();
+    let app_runner = app.clone();
+    let state_runner = state.clone();
+    std::thread::Builder::new()
+        .name("sniplet-scroll-runner".into())
+        .spawn(move || {
+            let _guard = runner_guard;
+            capture::ensure_per_monitor_v2_dpi();
+            std::thread::sleep(Duration::from_millis(100));
+
+            if let Err(err) = state_runner.scroll.start_with_full_options(
+                region,
+                cfg.scroll_frame_delay_ms,
+                cfg.scroll_max_frames as usize,
+                true,
+            ) {
+                eprintln!("Sniplet scroll capture failed to start: {err}");
+                return;
+            }
+
+            match state_runner.scroll.wait_and_take() {
+                Ok((stitched_img, stitch_res)) => {
+                    let frames_captured =
+                        (stitch_res.frame_shifts.len() as u32).saturating_add(1);
+                    match state_runner
+                        .history
+                        .record(&stitched_img, CaptureSourceKind::Scroll)
+                    {
+                        Ok(meta) => {
+                            let entry_id = meta.id.clone();
+                            *state_runner.last_stitched.lock() = Some(LastStitchedResult {
+                                image: stitched_img,
+                                frames_captured,
+                                recorded: true,
+                                recorded_entry_id: Some(entry_id.clone()),
+                            });
+                            emit_history_updated(&app_runner);
+                            if let Err(err) = open_or_focus_unified_history_window(
+                                &app_runner,
+                                &state_runner,
+                                &entry_id,
+                                Some("annotate"),
+                            ) {
+                                eprintln!(
+                                    "Sniplet failed to open preview/annotate window after scroll: {err}"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("Sniplet scroll history record failed: {err}");
+                            *state_runner.last_stitched.lock() = Some(LastStitchedResult {
+                                image: stitched_img,
+                                frames_captured,
+                                recorded: false,
+                                recorded_entry_id: None,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Sniplet scroll capture failed: {err}");
+                }
+            }
+        })
+        .map_err(|e| {
+            SnipletError::CaptureFailed(format!("failed to spawn scroll runner thread: {e}"))
+        })?;
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -1631,7 +1482,6 @@ pub async fn get_scroll_capture_status(
     state: State<'_, AppState>,
 ) -> Result<ScrollCaptureStatus, SnipletError> {
     let state = state.inner().clone();
-    state.scroll_hud_ready.store(true, Ordering::SeqCst);
     tauri::async_runtime::spawn_blocking(move || {
         let mut status = state.scroll.status();
         if status.finished && status.preview_data_url.is_none() {
@@ -2446,16 +2296,10 @@ pub async fn hide_overlay_cmd(
 }
 
 #[tauri::command]
-pub async fn close_scroll_hud_cmd(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), SnipletError> {
+pub async fn close_scroll_hud_cmd(state: State<'_, AppState>) -> Result<(), SnipletError> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         state.scroll.stop_if_active();
-        if let Some(w) = app.get_webview_window("scroll") {
-            let _ = w.hide();
-        }
         Ok(())
     })
     .await?
@@ -2548,52 +2392,6 @@ pub async fn pick_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn scroll_hud_bounds_respects_secondary_monitor_dpi_and_work_area() {
-        let work = RectI32 {
-            x: -1920,
-            y: 0,
-            width: 1920,
-            height: 1040,
-        };
-        let region = RectI32 {
-            x: -1500,
-            y: 80,
-            width: 800,
-            height: 400,
-        };
-        let hud = compute_scroll_hud_bounds_for_work_area(region, work, 1.5);
-        assert_eq!(hud.width, 570);
-        assert_eq!(hud.height, 225);
-        assert!(hud.x >= work.x + 18);
-        assert!(hud.y >= work.y + 18);
-        assert!(hud.x + hud.width as i32 <= work.x + work.width as i32 - 18);
-        assert!(hud.y + hud.height as i32 <= work.y + work.height as i32 - 18);
-    }
-
-    #[test]
-    fn scroll_hud_bounds_clamps_on_small_high_dpi_monitor() {
-        let work = RectI32 {
-            x: 2560,
-            y: 120,
-            width: 800,
-            height: 600,
-        };
-        let region = RectI32 {
-            x: 2600,
-            y: 140,
-            width: 720,
-            height: 540,
-        };
-        let hud = compute_scroll_hud_bounds_for_work_area(region, work, 1.5);
-        assert!(hud.width <= work.width - 36);
-        assert!(hud.height <= work.height - 36);
-        assert!(hud.x >= work.x + 18);
-        assert!(hud.y >= work.y + 18);
-        assert!(hud.x + hud.width as i32 <= work.x + work.width as i32 - 18);
-        assert!(hud.y + hud.height as i32 <= work.y + work.height as i32 - 18);
-    }
 
     #[test]
     fn independent_window_bounds_fits_large_and_small_images_centered_on_secondary_monitor() {
