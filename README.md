@@ -47,7 +47,7 @@ Sniplet/
 │   └── tests/                 # Rust 集成测试与回归测试
 └── scripts/
     ├── cargo-env.ps1          # 自动加载 MSVC 环境并执行 Cargo 命令
-    └── package.ps1            # Windows 一键打包脚本（直接输出 Sniplet.exe 至 release/）
+    └── package.ps1            # Windows 一键打包脚本（生成标准 NSIS 安装包并输出至 release/）
 ```
 
 ## 开发与构建
@@ -89,12 +89,12 @@ powershell -ExecutionPolicy Bypass -File scripts/cargo-env.ps1 build --release -
 .\src-tauri\target\release\sniplet.exe
 ```
 
-### 一键打包发布
+### 一键打包 Windows 安装包（NSIS `.exe`）
 
-使用 [scripts/package.ps1](scripts/package.ps1) 自动完成前端构建、Rust Release 编译、冒烟检查，并将最终可执行文件直接输出至 `release\Sniplet.exe`：
+使用根目录 [package.bat](package.bat) 或 [scripts/package.ps1](scripts/package.ps1) 自动完成前端构建、Tauri v2 NSIS 安装包构建与冒烟检查，并将标准 Windows `.exe` 安装包（`Sniplet_0.1.0_x64-setup.exe`）直接输出至 `release\` 目录：
 
 ```powershell
-# 方式一：直接在项目根目录双击或运行 package.bat（直接输出 release\Sniplet.exe）
+# 方式一：直接在项目根目录双击或运行 package.bat（输出 release\Sniplet_0.1.0_x64-setup.exe）
 .\package.bat
 
 # 方式二：运行 PowerShell 打包脚本（可附带 -RunTests 在打包前跑全量测试）

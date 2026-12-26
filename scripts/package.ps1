@@ -1,14 +1,14 @@
 <#
 .SYNOPSIS
-    Sniplet Windows one-click packaging script (Vue 3 + TypeScript + Tauri v2 + Rust static CRT).
+    Sniplet Windows NSIS installer packaging script (Vue 3 + TypeScript + Tauri v2 + Rust).
 
 .DESCRIPTION
     Steps:
-      1. Build Vue 3 + TypeScript frontend (vue-tsc + vite build -> frontend/dist)
+      1. Install frontend dependencies if missing (including @tauri-apps/cli)
       2. Optionally run frontend Vitest and Rust cargo tests (-RunTests)
-      3. Build Rust Release static-CRT executable via scripts/cargo-env.ps1
+      3. Load MSVC build environment and run `tauri build --bundles nsis`
       4. Optionally run binary smoke check (--smoke-test-exit)
-      5. Copy release executable directly to release\Sniplet.exe
+      5. Copy the generated NSIS .exe installer directly to release\
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts/package.ps1
@@ -52,20 +52,17 @@ function Write-Step([string]$Message) {
     Write-Host "==> $Message" -ForegroundColor Cyan
 }
 
-# 1. Frontend dependencies & build
-$nodeModulesDir = Join-Path $frontendDir 'node_modules'
-if (-not $SkipFrontendInstall -and -not (Test-Path $nodeModulesDir)) {
+# 1. Ensure frontend dependencies (including @tauri-apps/cli) are installed
+$tauriBin = Join-Path $frontendDir 'node_modules\.bin\tauri.cmd'
+if (-not $SkipFrontendInstall -and -not (Test-Path $tauriBin)) {
     Write-Step "Installing frontend dependencies (pnpm install)"
     & pnpm --dir $frontendDir install
     if ($LASTEXITCODE -ne 0) {
         throw "Frontend dependency install failed (exit code $LASTEXITCODE)"
     }
 }
-
-Write-Step "Building frontend (vue-tsc + vite build)"
-& pnpm --dir $frontendDir build
-if ($LASTEXITCODE -ne 0) {
-    throw "Frontend build failed (exit code $LASTEXITCODE)"
+if (-not (Test-Path $tauriBin)) {
+    throw "Tauri CLI not found at $tauriBin. Run 'pnpm --dir frontend install' first."
 }
 
 # 2. Optional test suite
@@ -84,12 +81,39 @@ if ($RunTests) {
     }
 }
 
-# 3. Rust Release build
-Write-Step "Building Rust Release executable ($productName v$version)"
-$cargoBuildArgs = @('build', '--release') + $cargoOfflineArgs
-& $cargoEnvScript @cargoBuildArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "Rust Release build failed (exit code $LASTEXITCODE)"
+# 3. Load MSVC toolchain env & ensure .cargo/config.toml is synced
+if (-not (Get-Command link.exe -ErrorAction SilentlyContinue)) {
+    $vcvars = 'D:\App\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat'
+    if (-not (Test-Path $vcvars)) {
+        throw "vcvars64.bat not found at $vcvars"
+    }
+    Write-Step "Loading MSVC x64 environment"
+    $envLines = cmd.exe /c "`"$vcvars`" > nul 2>&1 && set"
+    if ($LASTEXITCODE -ne 0) {
+        throw "vcvars64.bat failed with exit code $LASTEXITCODE"
+    }
+    foreach ($line in $envLines) {
+        if ($line -match '^([^=]+)=(.*)$') {
+            [System.Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
+        }
+    }
+}
+
+# 4. Run Tauri v2 NSIS build from repoRoot
+Write-Step "Building Windows NSIS installer ($productName v$version)"
+Push-Location $repoRoot
+try {
+    $tauriArgs = @('build', '--bundles', 'nsis')
+    if (-not $Online) {
+        $tauriArgs += @('--', '--offline')
+    }
+    & $tauriBin @tauriArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "Tauri NSIS build failed (exit code $LASTEXITCODE)"
+    }
+}
+finally {
+    Pop-Location
 }
 
 $builtExe = Join-Path $srcTauriDir 'target\release\sniplet.exe'
@@ -97,7 +121,7 @@ if (-not (Test-Path $builtExe)) {
     throw "Release binary not found: $builtExe"
 }
 
-# 4. Binary smoke verification
+# 5. Binary smoke verification
 if (-not $SkipSmokeTest) {
     Write-Step "Running Release binary smoke check (--smoke-test-exit)"
     & $builtExe --smoke-test-exit
@@ -106,21 +130,29 @@ if (-not $SkipSmokeTest) {
     }
 }
 
-# 5. Copy release executable directly to OutDir
-Write-Step "Copying release executable to $OutDir"
+# 6. Copy NSIS installer directly to OutDir
+$nsisDir = Join-Path $srcTauriDir 'target\release\bundle\nsis'
+$installerFile = Get-ChildItem -Path $nsisDir -Filter '*-setup.exe' -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1
+
+if (-not $installerFile) {
+    throw "NSIS installer (*-setup.exe) not found in $nsisDir"
+}
+
+Write-Step "Copying NSIS installer to $OutDir"
 if (-not (Test-Path $OutDir)) {
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 }
 
-$targetExeName = "$productName.exe"
-$outputExePath = Join-Path $OutDir $targetExeName
-Copy-Item -LiteralPath $builtExe -Destination $outputExePath -Force
+$outputInstallerPath = Join-Path $OutDir $installerFile.Name
+Copy-Item -LiteralPath $installerFile.FullName -Destination $outputInstallerPath -Force
 
-$exeHash = (Get-FileHash -LiteralPath $outputExePath -Algorithm SHA256).Hash.ToLowerInvariant()
-$exeSizeMb = [Math]::Round((Get-Item -LiteralPath $outputExePath).Length / 1MB, 2)
+$installerHash = (Get-FileHash -LiteralPath $outputInstallerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$installerSizeMb = [Math]::Round((Get-Item -LiteralPath $outputInstallerPath).Length / 1MB, 2)
 
 Write-Host ""
-Write-Host "Package complete!" -ForegroundColor Green
-Write-Host "  Version: $productName v$version (Windows x64)"
-Write-Host "  Output:  $outputExePath ($exeSizeMb MB)"
-Write-Host "  SHA256:  $exeHash"
+Write-Host "Installer package complete!" -ForegroundColor Green
+Write-Host "  Version:   $productName v$version (Windows x64 NSIS)"
+Write-Host "  Installer: $outputInstallerPath ($installerSizeMb MB)"
+Write-Host "  SHA256:    $installerHash"
