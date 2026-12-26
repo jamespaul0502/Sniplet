@@ -47,7 +47,7 @@ Sniplet/
 │   └── tests/                 # Rust 集成测试与回归测试
 └── scripts/
     ├── cargo-env.ps1          # 自动加载 MSVC 环境并执行 Cargo 命令
-    └── package.ps1            # Windows 一键打包脚本（生成便携目录、ZIP 与 SHA256 校验）
+    └── package.ps1            # Windows 一键打包脚本（直接输出 Sniplet.exe 至 release/）
 ```
 
 ## 开发与构建
@@ -89,12 +89,12 @@ powershell -ExecutionPolicy Bypass -File scripts/cargo-env.ps1 build --release -
 .\src-tauri\target\release\sniplet.exe
 ```
 
-### 一键打包发布（便携版 ZIP + SHA256）
+### 一键打包发布
 
-使用 [scripts/package.ps1](scripts/package.ps1) 自动完成前端构建、Rust Release 编译、冒烟检查与压缩打包（输出至 `release/` 目录）：
+使用 [scripts/package.ps1](scripts/package.ps1) 自动完成前端构建、Rust Release 编译、冒烟检查，并将最终可执行文件直接输出至 `release\Sniplet.exe`：
 
 ```powershell
-# 标准一键打包（输出 release/Sniplet-v0.1.0-win64.zip 及 SHA256 校验文件）
+# 标准一键打包（直接输出 release\Sniplet.exe）
 powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 
 # 打包前同时运行前后端全量单元测试

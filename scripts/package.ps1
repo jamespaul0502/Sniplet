@@ -8,7 +8,7 @@
       2. Optionally run frontend Vitest and Rust cargo tests (-RunTests)
       3. Build Rust Release static-CRT executable via scripts/cargo-env.ps1
       4. Optionally run binary smoke check (--smoke-test-exit)
-      5. Assemble portable folder, ZIP archive, and SHA-256 checksums under release/
+      5. Copy release executable directly to release\Sniplet.exe
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts/package.ps1
@@ -106,51 +106,21 @@ if (-not $SkipSmokeTest) {
     }
 }
 
-# 5. Assemble portable bundle, ZIP archive, and SHA-256 checksum file
-Write-Step "Packaging portable Windows x64 bundle"
+# 5. Copy release executable directly to OutDir
+Write-Step "Copying release executable to $OutDir"
 if (-not (Test-Path $OutDir)) {
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 }
 
-$bundleBaseName = "$productName-v$version-win64"
-$stageDir = Join-Path $OutDir $bundleBaseName
-$zipPath = Join-Path $OutDir "$bundleBaseName.zip"
-$checksumPath = Join-Path $OutDir "$bundleBaseName.sha256.txt"
-
-if (Test-Path $stageDir) {
-    Remove-Item -LiteralPath $stageDir -Recurse -Force
-}
-New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
-
 $targetExeName = "$productName.exe"
-Copy-Item -LiteralPath $builtExe -Destination (Join-Path $stageDir $targetExeName) -Force
+$outputExePath = Join-Path $OutDir $targetExeName
+Copy-Item -LiteralPath $builtExe -Destination $outputExePath -Force
 
-$readmePath = Join-Path $repoRoot 'README.md'
-if (Test-Path $readmePath) {
-    Copy-Item -LiteralPath $readmePath -Destination (Join-Path $stageDir 'README.md') -Force
-}
-
-if (Test-Path $zipPath) {
-    Remove-Item -LiteralPath $zipPath -Force
-}
-Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $zipPath -CompressionLevel Optimal -Force
-
-$exeHash = (Get-FileHash -LiteralPath (Join-Path $stageDir $targetExeName) -Algorithm SHA256).Hash.ToLowerInvariant()
-$zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-$checksumContent = @(
-    "$exeHash  $bundleBaseName/$targetExeName"
-    "$zipHash  $bundleBaseName.zip"
-) -join "`n"
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-[System.IO.File]::WriteAllText($checksumPath, ($checksumContent + "`n"), $utf8NoBom)
-
-$exeSizeMb = [Math]::Round((Get-Item -LiteralPath (Join-Path $stageDir $targetExeName)).Length / 1MB, 2)
-$zipSizeMb = [Math]::Round((Get-Item -LiteralPath $zipPath).Length / 1MB, 2)
+$exeHash = (Get-FileHash -LiteralPath $outputExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+$exeSizeMb = [Math]::Round((Get-Item -LiteralPath $outputExePath).Length / 1MB, 2)
 
 Write-Host ""
 Write-Host "Package complete!" -ForegroundColor Green
-Write-Host "  Version:  $productName v$version (Windows x64)"
-Write-Host "  Folder:   $stageDir"
-Write-Host "  Binary:   $targetExeName ($exeSizeMb MB) | SHA256: $exeHash"
-Write-Host "  Archive:  $zipPath ($zipSizeMb MB) | SHA256: $zipHash"
-Write-Host "  Checksum: $checksumPath"
+Write-Host "  Version: $productName v$version (Windows x64)"
+Write-Host "  Output:  $outputExePath ($exeSizeMb MB)"
+Write-Host "  SHA256:  $exeHash"
