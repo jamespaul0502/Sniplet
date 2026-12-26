@@ -94,10 +94,10 @@ powershell -ExecutionPolicy Bypass -File scripts/cargo-env.ps1 build --release -
 使用 [scripts/package.ps1](scripts/package.ps1) 自动完成前端构建、Rust Release 编译、冒烟检查，并将最终可执行文件直接输出至 `release\Sniplet.exe`：
 
 ```powershell
-# 标准一键打包（直接输出 release\Sniplet.exe）
-powershell -ExecutionPolicy Bypass -File scripts/package.ps1
+# 方式一：直接在项目根目录双击或运行 package.bat（直接输出 release\Sniplet.exe）
+.\package.bat
 
-# 打包前同时运行前后端全量单元测试
+# 方式二：运行 PowerShell 打包脚本（可附带 -RunTests 在打包前跑全量测试）
 powershell -ExecutionPolicy Bypass -File scripts/package.ps1 -RunTests
 ```
 
