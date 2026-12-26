@@ -699,9 +699,9 @@ pub fn format_tray_capture_label(shortcut: &str) -> String {
 pub fn format_tray_history_label(shortcut: &str) -> String {
     let s = shortcut.trim();
     if s.is_empty() {
-        "打开截图历史板 (未绑定)".to_string()
+        "剪切板 (未绑定)".to_string()
     } else {
-        format!("打开截图历史板 ({s})")
+        format!("剪切板 ({s})")
     }
 }
 
@@ -814,5 +814,17 @@ mod tests {
         assert!(after.shutting_down);
         assert!(after.cleaned_up);
         assert!(!after.hotkey_registered);
+    }
+
+    #[test]
+    fn embedded_tray_icon_decodes_256x256_rgba() {
+        let icon = load_embedded_tray_icon().expect("embedded icon.png should decode cleanly");
+        assert_eq!(icon.width(), 256);
+        assert_eq!(icon.height(), 256);
+        assert_eq!(icon.rgba().len(), 256 * 256 * 4);
+        // Center pixel should be the yellow center dot (R > 200, G > 170, B < 60, A = 255)
+        let center_idx = (128 * 256 + 128) * 4;
+        let px = &icon.rgba()[center_idx..center_idx + 4];
+        assert!(px[0] > 200 && px[1] > 170 && px[2] < 60 && px[3] == 255, "unexpected center pixel: {px:?}");
     }
 }

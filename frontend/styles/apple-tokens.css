@@ -34,6 +34,37 @@
   --glass-specular-top: rgba(255, 255, 255, 0.78);
   --glass-border: rgba(0, 0, 0, 0.08);
 
+  /* Dedicated Screenshot Toolbar Surface Tokens (Light: Crisp Apple White / Dark: Deep Black + Crisp White Ink) */
+  --toolbar-apple-bg: rgba(255, 255, 255, 0.96);
+  --toolbar-apple-bg-solid: #ffffff;
+  --toolbar-apple-border: rgba(0, 0, 0, 0.08);
+  --toolbar-apple-specular: rgba(255, 255, 255, 0.98);
+  --toolbar-apple-shadow: 0 10px 30px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.06),
+    0 0 0 0.5px rgba(0, 0, 0, 0.05);
+  --toolbar-apple-ink: #1d1d1f;
+  --toolbar-apple-ink-secondary: #6e6e73;
+  --toolbar-apple-subtle: rgba(0, 0, 0, 0.045);
+  --toolbar-apple-hover: rgba(0, 0, 0, 0.075);
+  --toolbar-apple-divider: rgba(0, 0, 0, 0.11);
+  --toolbar-apple-accent: #0066cc;
+  --toolbar-apple-accent-hover: #0055b3;
+  --toolbar-apple-accent-soft: rgba(0, 102, 204, 0.12);
+  --toolbar-apple-danger: #d70015;
+  --toolbar-apple-danger-soft: rgba(215, 0, 21, 0.1);
+  --toolbar-apple-select-bg: #ffffff;
+  --toolbar-apple-select-border: rgba(0, 0, 0, 0.06);
+  --toolbar-apple-select-border-hover: rgba(0, 0, 0, 0.12);
+  --toolbar-apple-slider-track: rgba(0, 0, 0, 0.15);
+  --toolbar-apple-slider-thumb-bg: #ffffff;
+  --toolbar-apple-swatch-border: rgba(0, 0, 0, 0.12);
+  --toolbar-apple-swatch-light-border: rgba(0, 0, 0, 0.28);
+  --toolbar-apple-swatch-ring: #ffffff;
+  --toolbar-apple-segment-bg: rgba(0, 0, 0, 0.055);
+  --toolbar-apple-segment-active-bg: #ffffff;
+  --toolbar-apple-segment-active-shadow: 0 1px 3px rgba(0, 0, 0, 0.12),
+    0 0.5px 1px rgba(0, 0, 0, 0.06);
+  --toolbar-apple-contrast-border: rgba(0, 0, 0, 0.34);
+
   /* Semantic Status Colors */
   --color-success: #248a3d;
   --color-success-soft: rgba(36, 138, 61, 0.12);
@@ -129,6 +160,36 @@
   --glass-specular-top: rgba(255, 255, 255, 0.16);
   --glass-border: rgba(255, 255, 255, 0.11);
 
+  /* Dedicated Screenshot Toolbar Surface Tokens (Dark Mode: Deep Black + Crisp White Ink) */
+  --toolbar-apple-bg: rgba(14, 14, 16, 0.96);
+  --toolbar-apple-bg-solid: #0d0d0f;
+  --toolbar-apple-border: rgba(255, 255, 255, 0.14);
+  --toolbar-apple-specular: rgba(255, 255, 255, 0.22);
+  --toolbar-apple-shadow: 0 14px 36px rgba(0, 0, 0, 0.62), 0 2px 10px rgba(0, 0, 0, 0.42),
+    0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  --toolbar-apple-ink: #ffffff;
+  --toolbar-apple-ink-secondary: rgba(245, 245, 247, 0.78);
+  --toolbar-apple-subtle: rgba(255, 255, 255, 0.09);
+  --toolbar-apple-hover: rgba(255, 255, 255, 0.14);
+  --toolbar-apple-divider: rgba(255, 255, 255, 0.16);
+  --toolbar-apple-accent: #2997ff;
+  --toolbar-apple-accent-hover: #47a6ff;
+  --toolbar-apple-accent-soft: rgba(41, 151, 255, 0.22);
+  --toolbar-apple-danger: #ff453a;
+  --toolbar-apple-danger-soft: rgba(255, 69, 58, 0.2);
+  --toolbar-apple-select-bg: #141416;
+  --toolbar-apple-select-border: rgba(255, 255, 255, 0.14);
+  --toolbar-apple-select-border-hover: rgba(255, 255, 255, 0.24);
+  --toolbar-apple-slider-track: rgba(255, 255, 255, 0.22);
+  --toolbar-apple-slider-thumb-bg: #ffffff;
+  --toolbar-apple-swatch-border: rgba(255, 255, 255, 0.3);
+  --toolbar-apple-swatch-light-border: rgba(255, 255, 255, 0.36);
+  --toolbar-apple-swatch-ring: #0d0d0f;
+  --toolbar-apple-segment-bg: rgba(255, 255, 255, 0.1);
+  --toolbar-apple-segment-active-bg: rgba(255, 255, 255, 0.22);
+  --toolbar-apple-segment-active-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+  --toolbar-apple-contrast-border: rgba(255, 255, 255, 0.42);
+
   --color-success: #30d158;
   --color-success-soft: rgba(48, 209, 88, 0.16);
   --color-danger: #ff453a;
@@ -164,6 +225,44 @@
   box-shadow: var(--shadow-glass);
 }
 
+/* Crisp Apple Floating Toolbar Surface (Light: Apple White / Dark: Deep Black + White Ink) */
+.apple-white-toolbar {
+  background: var(--toolbar-apple-bg);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  border: 1px solid var(--toolbar-apple-border);
+  border-top: 1px solid var(--toolbar-apple-specular);
+  box-shadow: var(--toolbar-apple-shadow);
+  color: var(--toolbar-apple-ink);
+}
+
+.apple-white-toolbar,
+.text-input-float {
+  color-scheme: light;
+  --color-surface: var(--toolbar-apple-bg-solid);
+  --color-ink-primary: var(--toolbar-apple-ink);
+  --color-ink-secondary: var(--toolbar-apple-ink-secondary);
+  --color-surface-subtle: var(--toolbar-apple-subtle);
+  --color-surface-hover: var(--toolbar-apple-hover);
+  --color-border: var(--toolbar-apple-border);
+  --color-border-strong: var(--toolbar-apple-divider);
+  --color-apple-blue: var(--toolbar-apple-accent);
+  --color-apple-blue-hover: var(--toolbar-apple-accent-hover);
+  --color-apple-blue-soft: var(--toolbar-apple-accent-soft);
+  --color-danger: var(--toolbar-apple-danger);
+  --color-danger-soft: var(--toolbar-apple-danger-soft);
+  --segment-bg: var(--toolbar-apple-segment-bg);
+  --segment-active-bg: var(--toolbar-apple-segment-active-bg);
+  --segment-active-shadow: var(--toolbar-apple-segment-active-shadow);
+}
+
+.dark .apple-white-toolbar,
+[data-theme='dark'] .apple-white-toolbar,
+.dark .text-input-float,
+[data-theme='dark'] .text-input-float {
+  color-scheme: dark;
+}
+
 /* Accessibility Fallbacks */
 @media (prefers-reduced-motion: reduce) {
   *,
@@ -190,6 +289,18 @@
     -webkit-backdrop-filter: none !important;
     border-color: var(--color-border-strong) !important;
   }
+
+  .apple-white-toolbar,
+  .text-input-float {
+    background: var(--toolbar-apple-bg-solid) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    border-color: var(--toolbar-apple-divider) !important;
+  }
+
+  .text-input-float {
+    border-color: var(--toolbar-apple-accent) !important;
+  }
 }
 
 @media (prefers-contrast: more) {
@@ -200,5 +311,13 @@
   .annotator-modal,
   .btn {
     border-color: var(--color-ink-secondary) !important;
+  }
+
+  .apple-white-toolbar {
+    border-color: var(--toolbar-apple-contrast-border) !important;
+  }
+
+  .text-input-float {
+    border-color: var(--toolbar-apple-accent) !important;
   }
 }

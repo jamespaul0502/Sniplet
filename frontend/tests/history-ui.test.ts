@@ -1,17 +1,29 @@
-import { describe, expect, it } from 'vitest';
+import { ref } from 'vue';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import historyViewSource from '../src/views/HistoryView.vue?raw';
 import {
   HistoryBoardModel,
   MAX_HISTORY_ITEMS,
   capToMax50,
+  createSelectionState,
   filterEntries,
+  formatBatchCopyToast,
+  formatBatchDeleteToast,
   formatSourceLabel,
   formatTimestamp,
+  getOrderedSelectedIds,
+  isSelectionModeActive,
+  pruneSelection,
+  toggleSelectAll,
+  toggleSelectionItem,
 } from '../src/lib/history-model';
+import { copyHistoryItems, deleteHistoryItems } from '../src/lib/tauri-bridge';
 import {
   formatHotkeyStatusSummary,
   formatThemeModeLabel,
   getThemeModeIcon,
   isInteractiveTitlebarTarget,
+  useHistoryBatchSelection,
 } from '../src/views/HistoryView.vue';
 import {
   LIGHTBOX_MAX_ZOOM,
@@ -42,6 +54,14 @@ function makeEntries(total: number): HistoryEntry[] {
   return list;
 }
 
+const historyViewTemplate =
+  historyViewSource.match(/<template>([\s\S]*?)<\/template>/)?.[1] ?? '';
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
 describe('history-model', () => {
   it('HistoryBoardModel enforces 50-item cap on 55 input entries', () => {
     expect(MAX_HISTORY_ITEMS).toBe(50);
@@ -56,7 +76,7 @@ describe('history-model', () => {
     expect(model.filteredEntries()[49].id).toBe('entry-6');
   });
 
-  it('HistoryBoardModel filters by source kind and supports deletion and reuse lookup', () => {
+  it('HistoryBoardModel supports source helpers, single delete, and batch delete', () => {
     const model = new HistoryBoardModel(makeEntries(20));
     expect(model.count()).toBe(20);
 
@@ -72,13 +92,13 @@ describe('history-model', () => {
     expect(all.length).toBe(20);
     expect(filterEntries(makeEntries(55), 'window').every((e) => e.source === 'window')).toBe(true);
 
-    const target = model.filteredEntries().find((e) => e.id === 'entry-18');
-    expect(target).toBeDefined();
-    expect(target?.width).toBe(338);
-
     model.removeById('entry-18');
     expect(model.count()).toBe(19);
     expect(model.filteredEntries().some((e) => e.id === 'entry-18')).toBe(false);
+
+    model.removeByIds(['entry-20', 'entry-19']);
+    expect(model.count()).toBe(17);
+    expect(model.filteredEntries().some((e) => e.id === 'entry-20' || e.id === 'entry-19')).toBe(false);
   });
 
   it('formatSourceLabel and formatTimestamp format UI metadata cleanly', () => {
@@ -91,6 +111,298 @@ describe('history-model', () => {
     const formatted = formatTimestamp(1_700_000_000_000);
     expect(formatted).toMatch(/^\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
     expect(formatTimestamp(0)).toBe('');
+  });
+
+  it('selection helpers support toggle, Shift range selection, select-all, ordering, and pruning', () => {
+    const entries = makeEntries(5); // entry-5, entry-4, entry-3, entry-2, entry-1
+    let state = createSelectionState();
+    expect(isSelectionModeActive(state)).toBe(false);
+
+    // Click checkbox on entry-4 enters multi-select mode and sets anchor
+    state = toggleSelectionItem(state, entries, 'entry-4', false);
+    expect(isSelectionModeActive(state)).toBe(true);
+    expect(getOrderedSelectedIds(entries, state.selectedIds)).toEqual(['entry-4']);
+    expect(state.anchorId).toBe('entry-4');
+
+    // Shift + Click on entry-2 selects range entry-4..entry-2 in display order
+    state = toggleSelectionItem(state, entries, 'entry-2', true);
+    expect(getOrderedSelectedIds(entries, state.selectedIds)).toEqual([
+      'entry-4',
+      'entry-3',
+      'entry-2',
+    ]);
+
+    // Reverse Shift + Click on entry-5 extends range to entry-5
+    state = toggleSelectionItem(state, entries, 'entry-5', true);
+    expect(getOrderedSelectedIds(entries, state.selectedIds)).toEqual([
+      'entry-5',
+      'entry-4',
+      'entry-3',
+      'entry-2',
+    ]);
+
+    // Select all then deselect all
+    state = toggleSelectAll(state, entries);
+    expect(state.selectedIds.size).toBe(5);
+    state = toggleSelectAll(state, entries);
+    expect(state.selectedIds.size).toBe(0);
+    expect(isSelectionModeActive(state)).toBe(true);
+
+    // Prune stale IDs after history refresh
+    state = toggleSelectionItem(state, entries, 'entry-5', false);
+    state = toggleSelectionItem(state, entries, 'entry-1', false);
+    const refreshed = entries.filter((item) => item.id !== 'entry-1');
+    state = pruneSelection(state, refreshed);
+    expect(getOrderedSelectedIds(refreshed, state.selectedIds)).toEqual(['entry-5']);
+    expect(state.anchorId).toBeNull();
+
+    // Toast formatting
+    expect(formatBatchCopyToast(1)).toBe('已复制到剪贴板');
+    expect(formatBatchCopyToast(3)).toBe('已复制 3 张截图，可直接粘贴到微信或文件夹');
+    expect(formatBatchDeleteToast(2)).toBe('已删除 2 张截图');
+  });
+});
+
+describe('HistoryView template cleanup & batch UI structure', () => {
+  it('removes #history-filters, #btn-capture-region, and .history-source-badge', () => {
+    expect(historyViewTemplate).not.toContain('id="history-filters"');
+    expect(historyViewTemplate).not.toContain('id="btn-capture-region"');
+    expect(historyViewTemplate).not.toContain('history-source-badge');
+    expect(historyViewTemplate).not.toContain('或点击上方「截图」');
+    expect(historyViewTemplate).toContain('开始截图，完成复制、保存或贴图后将自动收录于此。');
+  });
+
+  it('renders the unified Sniplet app icon inside .brand-mark instead of plain letter S', () => {
+    expect(historyViewSource).toContain("import snipletIconUrl from '../assets/sniplet-icon.png'");
+    expect(historyViewTemplate).not.toMatch(/<div[^>]*class="brand-mark"[^>]*>\s*S\s*<\/div>/);
+    const brandMarkBlock = historyViewTemplate.match(
+      /<div[^>]*class="brand-mark"[^>]*>([\s\S]*?)<\/div>/,
+    )?.[0];
+    expect(brandMarkBlock).toBeDefined();
+    expect(brandMarkBlock).toContain('data-tauri-drag-region');
+    expect(brandMarkBlock).toContain('<img');
+    expect(brandMarkBlock).toContain('class="brand-mark-img"');
+    expect(brandMarkBlock).toContain(':src="snipletIconUrl"');
+    expect(brandMarkBlock).toContain('alt="Sniplet"');
+    expect(brandMarkBlock).toContain('draggable="false"');
+  });
+
+  it('includes batch selection entry points, action bar, and confirmation modal', () => {
+    expect(historyViewTemplate).toContain('id="btn-batch-select"');
+    expect(historyViewTemplate).toContain('id="batch-action-bar"');
+    expect(historyViewTemplate).toContain('id="btn-batch-select-all"');
+    expect(historyViewTemplate).toContain('id="btn-batch-copy"');
+    expect(historyViewTemplate).toContain('id="btn-batch-delete"');
+    expect(historyViewTemplate).toContain('id="btn-batch-cancel"');
+    expect(historyViewTemplate).toContain('class="card-select-checkbox"');
+    expect(historyViewTemplate).toContain('id="batch-delete-modal"');
+    expect(historyViewTemplate).toContain('role="dialog"');
+    expect(historyViewTemplate).toContain('aria-modal="true"');
+  });
+});
+
+describe('HistoryView batch selection controller & Tauri IPC bridge', () => {
+  function setupMockTauri(invokeImpl: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>) {
+    const invoke = vi.fn(invokeImpl);
+    vi.stubGlobal('window', {
+      __TAURI__: {
+        core: { invoke },
+      },
+    });
+    return invoke;
+  }
+
+  it('hover checkbox click enters multi-select mode and selects item without requiring toggle button', () => {
+    const entries = ref(makeEntries(4));
+    const settingsOpen = ref(false);
+    const toasts: string[] = [];
+
+    const controller = useHistoryBatchSelection({
+      entries,
+      settingsOpen,
+      copyItems: async (ids) => ids.length,
+      deleteItems: async (ids) => ids.length,
+      onToast: (m) => toasts.push(m),
+    });
+
+    expect(controller.isMultiSelectMode.value).toBe(false);
+    controller.toggleCardSelection('entry-3', false);
+    expect(controller.isMultiSelectMode.value).toBe(true);
+    expect(controller.isSelected('entry-3')).toBe(true);
+    expect(controller.selectedCount.value).toBe(1);
+    expect(controller.orderedSelectedIds.value).toEqual(['entry-3']);
+  });
+
+  it('supports #btn-batch-select toggle, select-all / deselect-all, Shift range selection, and Esc exit', () => {
+    const entries = ref(makeEntries(5)); // entry-5..entry-1
+    const settingsOpen = ref(false);
+    const controller = useHistoryBatchSelection({
+      entries,
+      settingsOpen,
+      copyItems: async (ids) => ids.length,
+      deleteItems: async (ids) => ids.length,
+      onToast: () => {},
+    });
+
+    // Toggle on via #btn-batch-select
+    controller.toggleSelectionMode();
+    expect(controller.isMultiSelectMode.value).toBe(true);
+    expect(controller.selectedCount.value).toBe(0);
+
+    // Select all -> Deselect all
+    controller.toggleAllSelection();
+    expect(controller.isAllSelected.value).toBe(true);
+    expect(controller.selectedCount.value).toBe(5);
+
+    controller.toggleAllSelection();
+    expect(controller.isAllSelected.value).toBe(false);
+    expect(controller.selectedCount.value).toBe(0);
+
+    // Shift range selection: click entry-4 then Shift+click entry-2
+    controller.toggleCardSelection('entry-4', false);
+    controller.toggleCardSelection('entry-2', true);
+    expect(controller.orderedSelectedIds.value).toEqual(['entry-4', 'entry-3', 'entry-2']);
+
+    // Esc is ignored while SettingsPanel is open
+    settingsOpen.value = true;
+    expect(controller.handleEscapeKey()).toBe(false);
+    expect(controller.isMultiSelectMode.value).toBe(true);
+    settingsOpen.value = false;
+
+    // Esc exits multi-select mode and clears selection when modal & settings are closed
+    expect(controller.handleEscapeKey()).toBe(true);
+    expect(controller.isMultiSelectMode.value).toBe(false);
+    expect(controller.selectedCount.value).toBe(0);
+  });
+
+  it('batch copy invokes copy_history_items with selected IDs in display order and shows proper toast', async () => {
+    const invoke = setupMockTauri(async (cmd, args) => {
+      if (cmd === 'copy_history_items') {
+        const ids = (args?.ids as string[]) ?? [];
+        return ids.length;
+      }
+      return null;
+    });
+
+    const entries = ref(makeEntries(4)); // entry-4, entry-3, entry-2, entry-1
+    const settingsOpen = ref(false);
+    const toasts: string[] = [];
+
+    const controller = useHistoryBatchSelection({
+      entries,
+      settingsOpen,
+      copyItems: copyHistoryItems,
+      deleteItems: deleteHistoryItems,
+      onToast: (m) => toasts.push(m),
+    });
+
+    // Select out of display order (entry-1 then entry-4)
+    controller.toggleCardSelection('entry-1', false);
+    controller.toggleCardSelection('entry-4', false);
+    expect(controller.orderedSelectedIds.value).toEqual(['entry-4', 'entry-1']);
+
+    await controller.handleBatchCopy();
+    expect(invoke).toHaveBeenCalledWith('copy_history_items', {
+      ids: ['entry-4', 'entry-1'],
+    });
+    expect(toasts.at(-1)).toBe('已复制 2 张截图，可直接粘贴到微信或文件夹');
+    // Selection stays active so user can delete right after copying
+    expect(controller.isMultiSelectMode.value).toBe(true);
+    expect(controller.selectedCount.value).toBe(2);
+
+    // Single-item batch copy shows concise clipboard toast
+    controller.toggleCardSelection('entry-4', false);
+    await controller.handleBatchCopy();
+    expect(invoke).toHaveBeenLastCalledWith('copy_history_items', {
+      ids: ['entry-1'],
+    });
+    expect(toasts.at(-1)).toBe('已复制到剪贴板');
+  });
+
+  it('batch delete opens confirmation modal, cancel preserves items, confirm invokes delete_history_items and updates list', async () => {
+    const invoke = setupMockTauri(async (cmd, args) => {
+      if (cmd === 'delete_history_items') {
+        const ids = (args?.ids as string[]) ?? [];
+        return ids.length;
+      }
+      return null;
+    });
+
+    const entries = ref(makeEntries(4)); // entry-4, entry-3, entry-2, entry-1
+    const settingsOpen = ref(false);
+    const deletedThumbIds: string[] = [];
+    const toasts: string[] = [];
+
+    const controller = useHistoryBatchSelection({
+      entries,
+      settingsOpen,
+      copyItems: copyHistoryItems,
+      deleteItems: deleteHistoryItems,
+      onDeletedIds: (ids) => deletedThumbIds.push(...ids),
+      onToast: (m) => toasts.push(m),
+    });
+
+    controller.toggleCardSelection('entry-3', false);
+    controller.toggleCardSelection('entry-2', false);
+
+    // Open confirmation modal
+    controller.openBatchDeleteModal();
+    expect(controller.batchDeleteModalOpen.value).toBe(true);
+
+    // Esc closes modal first without clearing selection or deleting items
+    expect(controller.handleEscapeKey()).toBe(true);
+    expect(controller.batchDeleteModalOpen.value).toBe(false);
+    expect(controller.isMultiSelectMode.value).toBe(true);
+    expect(controller.selectedCount.value).toBe(2);
+    expect(entries.value.length).toBe(4);
+    expect(invoke).not.toHaveBeenCalled();
+
+    // Open modal again and cancel explicitly
+    controller.openBatchDeleteModal();
+    controller.closeBatchDeleteModal();
+    expect(controller.batchDeleteModalOpen.value).toBe(false);
+    expect(entries.value.length).toBe(4);
+
+    // Open modal and confirm delete
+    controller.openBatchDeleteModal();
+    await controller.confirmBatchDelete();
+
+    expect(invoke).toHaveBeenCalledWith('delete_history_items', {
+      ids: ['entry-3', 'entry-2'],
+    });
+    expect(entries.value.map((e) => e.id)).toEqual(['entry-4', 'entry-1']);
+    expect(deletedThumbIds).toEqual(['entry-3', 'entry-2']);
+    expect(controller.batchDeleteModalOpen.value).toBe(false);
+    expect(controller.isMultiSelectMode.value).toBe(false);
+    expect(controller.selectedCount.value).toBe(0);
+    expect(toasts.at(-1)).toBe('已删除 2 张截图');
+  });
+
+  it('prunes selected IDs when history refreshes and exits when list becomes empty', () => {
+    const entries = ref(makeEntries(3)); // entry-3, entry-2, entry-1
+    const settingsOpen = ref(false);
+
+    const controller = useHistoryBatchSelection({
+      entries,
+      settingsOpen,
+      copyItems: async (ids) => ids.length,
+      deleteItems: async (ids) => ids.length,
+      onToast: () => {},
+    });
+
+    controller.toggleCardSelection('entry-3', false);
+    controller.toggleCardSelection('entry-1', false);
+
+    // Refresh drops entry-1
+    entries.value = entries.value.filter((item) => item.id !== 'entry-1');
+    controller.pruneByEntries(entries.value);
+    expect(controller.orderedSelectedIds.value).toEqual(['entry-3']);
+
+    // Refresh empties list -> exits multi-select mode
+    entries.value = [];
+    controller.pruneByEntries(entries.value);
+    expect(controller.isMultiSelectMode.value).toBe(false);
+    expect(controller.selectedCount.value).toBe(0);
   });
 });
 

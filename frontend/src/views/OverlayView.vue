@@ -1548,7 +1548,7 @@ onBeforeUnmount(() => {
     />
     <div
       id="selection-info"
-      class="selection-info-tag liquid-glass"
+      class="selection-info-tag apple-white-toolbar"
       :class="{ hidden: !selectionInfoVisible }"
       :style="selectionInfoStyle"
     >
@@ -1596,7 +1596,7 @@ onBeforeUnmount(() => {
     <div
       id="scroll-select-bar"
       ref="scrollBarRef"
-      class="overlay-toolbar liquid-glass"
+      class="overlay-toolbar apple-white-toolbar"
       :class="{ hidden: !scrollBarVisible }"
       :style="scrollBarStyle"
     >
@@ -1620,7 +1620,7 @@ onBeforeUnmount(() => {
       id="text-input-float"
       ref="textInputRef"
       v-model="textInputValue"
-      class="text-input-float liquid-glass"
+      class="text-input-float apple-white-toolbar"
       :class="{ hidden: !textInputVisible }"
       :style="textInputStyle"
       type="text"

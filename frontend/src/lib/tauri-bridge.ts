@@ -211,6 +211,9 @@ export const getHistoryThumbnailDataUrl = (
 export const copyHistoryItem = (id: string) =>
   invokeCommand<void>('copy_history_item', { id });
 
+export const copyHistoryItems = (ids: string[]) =>
+  invokeCommand<number>('copy_history_items', { ids });
+
 export const saveHistoryItem = (
   id: string,
   path: string | null = null,
@@ -248,6 +251,9 @@ export const exportHistoryAnnotated = (
 
 export const deleteHistoryItem = (id: string) =>
   invokeCommand<void>('delete_history_item', { id });
+
+export const deleteHistoryItems = (ids: string[]) =>
+  invokeCommand<number>('delete_history_items', { ids });
 
 // Lifecycle & Tray Menu
 export type TrayMenuAction = 'capture_region' | 'open_history' | 'open_settings' | 'exit_app';

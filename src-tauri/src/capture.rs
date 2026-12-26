@@ -1,7 +1,8 @@
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Cursor, Read};
-use std::path::Path;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::thread;
 use std::time::Duration;
@@ -39,7 +40,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
-use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5};
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP};
 use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_R4,
 };
@@ -1643,6 +1644,114 @@ pub fn copy_image_to_clipboard(img: &RgbaImageData) -> Result<(), SnipletError> 
     Ok(())
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct DropFilesHeader {
+    p_files: u32,
+    pt_x: i32,
+    pt_y: i32,
+    f_nc: i32,
+    f_wide: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<DropFilesHeader>() == 20);
+
+pub(crate) fn build_hdrop_bytes(paths: &[PathBuf]) -> Result<Vec<u8>, SnipletError> {
+    if paths.is_empty() {
+        return Err(SnipletError::InvalidArgument(
+            "cannot build CF_HDROP payload from empty path list".into(),
+        ));
+    }
+
+    let header = DropFilesHeader {
+        p_files: std::mem::size_of::<DropFilesHeader>() as u32,
+        pt_x: 0,
+        pt_y: 0,
+        f_nc: 0,
+        f_wide: 1,
+    };
+
+    let estimated_utf16_bytes: usize = paths
+        .iter()
+        .map(|p| (p.as_os_str().len() + 1) * 2)
+        .sum::<usize>()
+        + 2;
+    let mut out = Vec::with_capacity(std::mem::size_of::<DropFilesHeader>() + estimated_utf16_bytes);
+
+    out.extend_from_slice(&header.p_files.to_le_bytes());
+    out.extend_from_slice(&header.pt_x.to_le_bytes());
+    out.extend_from_slice(&header.pt_y.to_le_bytes());
+    out.extend_from_slice(&header.f_nc.to_le_bytes());
+    out.extend_from_slice(&header.f_wide.to_le_bytes());
+
+    for path in paths {
+        if path.as_os_str().is_empty() {
+            return Err(SnipletError::InvalidArgument(
+                "CF_HDROP file path cannot be empty".into(),
+            ));
+        }
+        for unit in path.as_os_str().encode_wide() {
+            if unit == 0 {
+                return Err(SnipletError::InvalidArgument(
+                    "CF_HDROP file path cannot contain interior NUL".into(),
+                ));
+            }
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+
+    // Final double-null UTF-16 terminator
+    out.extend_from_slice(&0u16.to_le_bytes());
+    Ok(out)
+}
+
+pub fn copy_file_paths_to_clipboard(paths: &[PathBuf]) -> Result<(), SnipletError> {
+    let hdrop_bytes = build_hdrop_bytes(paths)?;
+    let hg_drop = alloc_global_from_bytes(&hdrop_bytes)?;
+
+    let owner_guard = match create_temp_clipboard_owner() {
+        Ok(g) => g,
+        Err(e) => {
+            unsafe {
+                let _ = GlobalFree(Some(hg_drop));
+            }
+            return Err(e);
+        }
+    };
+
+    let _guard = match open_clipboard_with_retry(owner_guard.0) {
+        Ok(g) => g,
+        Err(e) => {
+            unsafe {
+                let _ = GlobalFree(Some(hg_drop));
+            }
+            return Err(e);
+        }
+    };
+
+    unsafe {
+        if let Err(e) = EmptyClipboard() {
+            let _ = GlobalFree(Some(hg_drop));
+            return Err(SnipletError::ClipboardError(format!(
+                "EmptyClipboard failed: {e}"
+            )));
+        }
+
+        if let Err(e) = SetClipboardData(
+            CF_HDROP.0 as u32,
+            Some(windows::Win32::Foundation::HANDLE(hg_drop.0)),
+        ) {
+            let _ = GlobalFree(Some(hg_drop));
+            return Err(SnipletError::ClipboardError(format!(
+                "SetClipboardData(CF_HDROP) failed: {e}"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 pub fn read_image_from_clipboard() -> Result<RgbaImageData, SnipletError> {
     let _guard = open_clipboard_with_retry(None)?;
 
@@ -2052,5 +2161,113 @@ mod tests {
         assert_eq!(img.width, rect.width);
         assert_eq!(img.height, rect.height);
         let _ = current_cursor_pos();
+    }
+
+    #[test]
+    fn build_hdrop_bytes_header_utf16_and_validation() {
+        assert_eq!(std::mem::size_of::<DropFilesHeader>(), 20);
+        assert_eq!(CF_HDROP.0 as u32, 15u32);
+
+        // Empty list rejected
+        assert!(matches!(
+            build_hdrop_bytes(&[]),
+            Err(SnipletError::InvalidArgument(_))
+        ));
+        // Empty path rejected
+        assert!(matches!(
+            build_hdrop_bytes(&[PathBuf::new()]),
+            Err(SnipletError::InvalidArgument(_))
+        ));
+
+        let paths = vec![
+            PathBuf::from(r"C:\Users\Test\截图_1.png"),
+            PathBuf::from(r"D:\Sniplet\history\abc-123.png"),
+        ];
+        let bytes = build_hdrop_bytes(&paths).unwrap();
+        assert!(bytes.len() > 20);
+
+        // Verify 20-byte DROPFILES header
+        let p_files = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let pt_x = i32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let pt_y = i32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let f_nc = i32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let f_wide = i32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        assert_eq!(p_files, 20);
+        assert_eq!(pt_x, 0);
+        assert_eq!(pt_y, 0);
+        assert_eq!(f_nc, 0);
+        assert_eq!(f_wide, 1);
+
+        // Decode UTF-16LE payload after 20-byte header
+        let payload = &bytes[20..];
+        assert_eq!(payload.len() % 2, 0);
+        let units: Vec<u16> = payload
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+
+        // Must end with double UTF-16 null terminator (last path NUL + list NUL)
+        assert!(units.len() >= 2);
+        assert_eq!(units[units.len() - 2], 0);
+        assert_eq!(units[units.len() - 1], 0);
+
+        // Split NUL-terminated UTF-16 strings before final terminator
+        let decoded: Vec<String> = units[..units.len() - 1]
+            .split(|&u| u == 0)
+            .filter(|s| !s.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect();
+        assert_eq!(
+            decoded,
+            vec![
+                r"C:\Users\Test\截图_1.png".to_string(),
+                r"D:\Sniplet\history\abc-123.png".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn clipboard_hdrop_copy_roundtrip() {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{
+            CreateMutexW, ReleaseMutex, WaitForSingleObject, INFINITE,
+        };
+
+        let name: Vec<u16> = "Local\\Sniplet_Test_Clipboard_Mutex\0"
+            .encode_utf16()
+            .collect();
+        unsafe {
+            let mtx = CreateMutexW(None, false, PCWSTR(name.as_ptr())).unwrap();
+            let wait = WaitForSingleObject(mtx, INFINITE);
+            assert!(wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED);
+
+            let paths = vec![
+                PathBuf::from(r"C:\Temp\sniplet_a.png"),
+                PathBuf::from(r"C:\Temp\sniplet_b.png"),
+            ];
+            let expected = build_hdrop_bytes(&paths).unwrap();
+            match copy_file_paths_to_clipboard(&paths) {
+                Ok(()) => {
+                    let _guard = open_clipboard_with_retry(None).unwrap();
+                    assert!(IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok());
+                    let handle = GetClipboardData(CF_HDROP.0 as u32).unwrap();
+                    let hglobal = HGLOBAL(handle.0);
+                    let total_size = GlobalSize(hglobal);
+                    assert!(total_size >= expected.len());
+                    let ptr = GlobalLock(hglobal);
+                    assert!(!ptr.is_null());
+                    let _lock_guard = GlobalLockGuard { hglobal, ptr };
+                    let slice = std::slice::from_raw_parts(ptr as *const u8, expected.len());
+                    assert_eq!(slice, expected.as_slice());
+                }
+                Err(SnipletError::ClipboardError(msg)) if msg.contains("0x80070005") => {
+                    eprintln!("skipping live CF_HDROP clipboard assertion in UI-restricted sandbox: {msg}");
+                }
+                Err(e) => panic!("unexpected CF_HDROP clipboard error: {e:?}"),
+            }
+
+            let _ = ReleaseMutex(mtx);
+            let _ = CloseHandle(mtx);
+        }
     }
 }

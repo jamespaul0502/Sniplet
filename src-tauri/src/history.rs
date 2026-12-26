@@ -76,6 +76,44 @@ fn resolve_entry_path(base_dir: &Path, id: &str) -> Option<PathBuf> {
     Some(candidate)
 }
 
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        const VERBATIM_UNC: [u16; 8] = [
+            b'\\' as u16,
+            b'\\' as u16,
+            b'?' as u16,
+            b'\\' as u16,
+            b'U' as u16,
+            b'N' as u16,
+            b'C' as u16,
+            b'\\' as u16,
+        ];
+        const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+
+        if wide.starts_with(&VERBATIM_UNC) {
+            let mut unc = Vec::with_capacity(wide.len() - 6);
+            unc.push(b'\\' as u16);
+            unc.push(b'\\' as u16);
+            unc.extend_from_slice(&wide[8..]);
+            return PathBuf::from(OsString::from_wide(&unc));
+        }
+        if wide.starts_with(&VERBATIM_PREFIX) {
+            return PathBuf::from(OsString::from_wide(&wide[4..]));
+        }
+    }
+    path
+}
+
+fn clean_canonical_path(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_windows_verbatim_prefix(resolved)
+}
+
 impl HistoryStore {
     pub fn new(base_dir: PathBuf) -> Result<Self, SnipletError> {
         std::fs::create_dir_all(&base_dir)?;
@@ -425,6 +463,51 @@ impl HistoryStore {
         load_image(&path)
     }
 
+    pub fn get_file_paths(&self, ids: &[String]) -> Result<Vec<PathBuf>, SnipletError> {
+        if ids.is_empty() {
+            return Err(SnipletError::InvalidArgument(
+                "history id list cannot be empty".into(),
+            ));
+        }
+
+        let mut unique_ids = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::with_capacity(ids.len());
+        for id in ids {
+            if !is_valid_history_id(id) {
+                return Err(SnipletError::InvalidArgument(format!(
+                    "invalid history id '{id}'"
+                )));
+            }
+            if seen.insert(id.as_str()) {
+                unique_ids.push(id.as_str());
+            }
+        }
+
+        let inner = self.inner.lock();
+        let entry_ids: HashSet<&str> = inner.entries.iter().map(|e| e.id.as_str()).collect();
+        let mut paths = Vec::with_capacity(unique_ids.len());
+
+        for id in unique_ids {
+            if !entry_ids.contains(id) {
+                continue;
+            }
+            let resolved = resolve_entry_path(&inner.base_dir, id).ok_or_else(|| {
+                SnipletError::InvalidArgument(format!("invalid history id '{id}'"))
+            })?;
+            if resolved.is_file() {
+                paths.push(clean_canonical_path(&resolved));
+            }
+        }
+
+        if paths.is_empty() {
+            return Err(SnipletError::NotFound(
+                "no matching history image files found".into(),
+            ));
+        }
+
+        Ok(paths)
+    }
+
     pub fn delete(&self, id: &str) -> Result<(), SnipletError> {
         if !is_valid_history_id(id) {
             return Err(SnipletError::InvalidArgument(format!(
@@ -447,6 +530,51 @@ impl HistoryStore {
         let index_path = inner.base_dir.join(INDEX_FILE_NAME);
         atomic_write_json(&index_path, &inner.entries)?;
         Ok(())
+    }
+
+    pub fn delete_many(&self, ids: &[String]) -> Result<usize, SnipletError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+
+        let mut id_set = HashSet::with_capacity(ids.len());
+        for id in ids {
+            if !is_valid_history_id(id) {
+                return Err(SnipletError::InvalidArgument(format!(
+                    "invalid history id '{id}'"
+                )));
+            }
+            id_set.insert(id.as_str());
+        }
+
+        let mut inner = self.inner.lock();
+        let mut removed_paths = Vec::new();
+        let mut kept = VecDeque::with_capacity(inner.entries.len());
+
+        for entry in &inner.entries {
+            if id_set.contains(entry.id.as_str()) {
+                if let Some(path) = resolve_entry_path(&inner.base_dir, &entry.id) {
+                    removed_paths.push(path);
+                }
+            } else {
+                kept.push_back(entry.clone());
+            }
+        }
+
+        let deleted_count = inner.entries.len() - kept.len();
+        if deleted_count == 0 {
+            return Ok(0);
+        }
+
+        let index_path = inner.base_dir.join(INDEX_FILE_NAME);
+        atomic_write_json(&index_path, &kept)?;
+        inner.entries = kept;
+
+        for path in removed_paths {
+            remove_file_if_exists(&path)?;
+        }
+
+        Ok(deleted_count)
     }
 
     pub fn clear(&self) -> Result<(), SnipletError> {
@@ -680,5 +808,147 @@ mod tests {
         store_c.switch_base_dir(dir_new.path().to_path_buf()).unwrap();
         assert!(!dir_new.path().join(format!("{}.png", old_loser.id)).exists());
         assert_eq!(store_c.list().len(), 2);
+    }
+
+    #[test]
+    fn get_file_paths_preserves_order_deduplicates_strips_verbatim_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::new(dir.path().to_path_buf()).unwrap();
+
+        let img1 = RgbaImageData::new(2, 2, vec![1, 2, 3, 255].repeat(4)).unwrap();
+        let img2 = RgbaImageData::new(2, 2, vec![4, 5, 6, 255].repeat(4)).unwrap();
+        let img3 = RgbaImageData::new(2, 2, vec![7, 8, 9, 255].repeat(4)).unwrap();
+        let m1 = store.record(&img1, CaptureSourceKind::Region).unwrap();
+        let m2 = store.record(&img2, CaptureSourceKind::Region).unwrap();
+        let m3 = store.record(&img3, CaptureSourceKind::Region).unwrap();
+
+        // Empty list rejected
+        assert!(matches!(
+            store.get_file_paths(&[]),
+            Err(SnipletError::InvalidArgument(_))
+        ));
+
+        // Invalid id rejected even when mixed with valid ids
+        assert!(matches!(
+            store.get_file_paths(&[m1.id.clone(), "../escape".to_string()]),
+            Err(SnipletError::InvalidArgument(_))
+        ));
+
+        // All non-existent valid ids -> NotFound
+        assert!(matches!(
+            store.get_file_paths(&["nonexistent-1".to_string(), "nonexistent-2".to_string()]),
+            Err(SnipletError::NotFound(_))
+        ));
+
+        // Preserves requested order, deduplicates, skips missing ids, and strips `\\?\` prefix
+        let req = vec![
+            m3.id.clone(),
+            "missing-valid-id".to_string(),
+            m1.id.clone(),
+            m3.id.clone(),
+            m2.id.clone(),
+        ];
+        let paths = store.get_file_paths(&req).unwrap();
+        assert_eq!(paths.len(), 3);
+        let file_names: Vec<String> = paths
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            file_names,
+            vec![
+                format!("{}.png", m3.id),
+                format!("{}.png", m1.id),
+                format!("{}.png", m2.id),
+            ]
+        );
+        for p in &paths {
+            assert!(p.is_file());
+            assert!(p.is_absolute());
+            let s = p.to_string_lossy();
+            assert!(
+                !s.starts_with(r"\\?\"),
+                "returned path must not have extended verbatim prefix: {s}"
+            );
+        }
+
+        // Verify UNC and local verbatim stripping helper directly
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\Test\a.png")),
+                PathBuf::from(r"C:\Users\Test\a.png")
+            );
+            assert_eq!(
+                strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\a.png")),
+                PathBuf::from(r"\\server\share\a.png")
+            );
+        }
+
+        // If a PNG was removed out-of-band on disk, skip it and error if none remain
+        std::fs::remove_file(dir.path().join(format!("{}.png", m1.id))).unwrap();
+        assert!(matches!(
+            store.get_file_paths(&[m1.id.clone()]),
+            Err(SnipletError::NotFound(_))
+        ));
+        let partial = store.get_file_paths(&[m1.id.clone(), m2.id.clone()]).unwrap();
+        assert_eq!(partial.len(), 1);
+        assert_eq!(
+            partial[0].file_name().unwrap().to_string_lossy(),
+            format!("{}.png", m2.id)
+        );
+    }
+
+    #[test]
+    fn delete_many_validates_deduplicates_deletes_files_and_persists_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::new(dir.path().to_path_buf()).unwrap();
+
+        let img = RgbaImageData::new(2, 2, vec![10, 20, 30, 255].repeat(4)).unwrap();
+        let m1 = store.record(&img, CaptureSourceKind::Region).unwrap();
+        let m2 = store.record(&img, CaptureSourceKind::Region).unwrap();
+        let m3 = store.record(&img, CaptureSourceKind::Region).unwrap();
+        let m4 = store.record(&img, CaptureSourceKind::Region).unwrap();
+
+        // Empty list is a no-op returning 0
+        assert_eq!(store.delete_many(&[]).unwrap(), 0);
+        assert_eq!(store.list().len(), 4);
+
+        // Non-existent valid ids return 0 and leave entries untouched
+        assert_eq!(store.delete_many(&["does-not-exist".to_string()]).unwrap(), 0);
+        assert_eq!(store.list().len(), 4);
+
+        // Any invalid id rejects the entire batch without deleting valid ones
+        assert!(matches!(
+            store.delete_many(&[m1.id.clone(), "../bad".to_string()]),
+            Err(SnipletError::InvalidArgument(_))
+        ));
+        assert_eq!(store.list().len(), 4);
+        assert!(dir.path().join(format!("{}.png", m1.id)).exists());
+
+        // Delete m1 and m3 with duplicates and an unknown id mixed in
+        let deleted = store
+            .delete_many(&[
+                m1.id.clone(),
+                m3.id.clone(),
+                m1.id.clone(),
+                "unknown-id".to_string(),
+            ])
+            .unwrap();
+        assert_eq!(deleted, 2);
+
+        // Verify disk files and remaining entries
+        assert!(!dir.path().join(format!("{}.png", m1.id)).exists());
+        assert!(dir.path().join(format!("{}.png", m2.id)).exists());
+        assert!(!dir.path().join(format!("{}.png", m3.id)).exists());
+        assert!(dir.path().join(format!("{}.png", m4.id)).exists());
+
+        let remaining_ids: Vec<String> = store.list().into_iter().map(|e| e.id).collect();
+        assert_eq!(remaining_ids, vec![m4.id.clone(), m2.id.clone()]);
+
+        // Reload from disk verifies atomic index.json update persisted
+        let reloaded = HistoryStore::new(dir.path().to_path_buf()).unwrap();
+        let reloaded_ids: Vec<String> = reloaded.list().into_iter().map(|e| e.id).collect();
+        assert_eq!(reloaded_ids, vec![m4.id, m2.id]);
     }
 }

@@ -67,10 +67,24 @@ export function resolvePreviewIdAfterDelete(
   }
   return entries[idx - 1].id;
 }
+
+export function isEditableKeyTarget(target: EventTarget | null | undefined): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as HTMLElement;
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (el.isContentEditable) return true;
+  if (typeof el.getAttribute === 'function') {
+    const ce = el.getAttribute('contenteditable');
+    if (ce === '' || ce === 'true') return true;
+  }
+  return false;
+}
 </script>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import snipletIconUrl from '../assets/sniplet-icon.png';
 import AnnotationCanvas from '../components/AnnotationCanvas.vue';
 import AppleIcon from '../components/AppleIcon.vue';
 import { formatSourceLabel, formatTimestamp } from '../lib/history-model';
@@ -112,13 +126,15 @@ const canvasKey = ref(0);
 const fallbackWidth = ref(0);
 const fallbackHeight = ref(0);
 
-// Zoom & Pan state
+// Zoom & Pan state (shared seamlessly across preview & annotate modes)
 const zoomMode = ref<'fit' | 'custom'>('fit');
 const zoomScale = ref(1);
 const panX = ref(0);
 const panY = ref(0);
 const isPanning = ref(false);
 const imgRef = ref<HTMLImageElement | null>(null);
+const annotateBodyRef = ref<HTMLElement | null>(null);
+const annotCanvasRef = ref<InstanceType<typeof AnnotationCanvas> | null>(null);
 
 const toastMessage = ref('');
 const toastVisible = ref(false);
@@ -174,6 +190,7 @@ const imageStyle = computed(() => {
     height: baseH > 0 ? `${Math.max(1, Math.round(baseH * zoomScale.value))}px` : undefined,
     maxWidth: 'none',
     maxHeight: 'none',
+    flexShrink: '0',
     transform: `translate3d(${panX.value}px, ${panY.value}px, 0)`,
   };
 });
@@ -237,6 +254,20 @@ function getEffectiveCurrentZoom(): number {
   if (zoomMode.value === 'custom') {
     return zoomScale.value;
   }
+  if (mode.value === 'annotate') {
+    const canvasZoom = annotCanvasRef.value?.getEffectiveZoom?.();
+    if (typeof canvasZoom === 'number' && Number.isFinite(canvasZoom) && canvasZoom > 0) {
+      return clampLightboxZoom(canvasZoom);
+    }
+    const body = annotateBodyRef.value;
+    if (body && displayWidth.value > 0 && displayHeight.value > 0) {
+      const availW = Math.max(64, body.clientWidth - 32);
+      const availH = Math.max(64, body.clientHeight - 120);
+      const fitRatio = Math.min(availW / displayWidth.value, availH / displayHeight.value, 1);
+      return clampLightboxZoom(fitRatio);
+    }
+    return 1;
+  }
   const img = imgRef.value;
   const baseW = currentEntry.value?.width || img?.naturalWidth || 0;
   if (img && baseW > 0) {
@@ -250,8 +281,14 @@ function getEffectiveCurrentZoom(): number {
 
 function zoom(direction: 'in' | 'out') {
   const base = getEffectiveCurrentZoom();
+  const nextScale = stepLightboxZoom(base, direction);
+  const prevPanX = zoomMode.value === 'custom' ? panX.value : 0;
+  const prevPanY = zoomMode.value === 'custom' ? panY.value : 0;
+  const ratio = base > 0 ? nextScale / base : 1;
   zoomMode.value = 'custom';
-  zoomScale.value = stepLightboxZoom(base, direction);
+  zoomScale.value = nextScale;
+  panX.value = Math.round(prevPanX * ratio * 100) / 100;
+  panY.value = Math.round(prevPanY * ratio * 100) / 100;
 }
 
 function setActualSize() {
@@ -275,18 +312,17 @@ function toggleFitOrActual() {
 
 function switchMode(next: PreviewMode) {
   if (annotatorBusy.value || mode.value === next) return;
+  isPanning.value = false;
   mode.value = next;
   if (next === 'annotate') {
     canvasKey.value += 1;
-  } else {
-    resetTransform();
   }
 }
 
 function exitAnnotateMode() {
   if (annotatorBusy.value) return;
+  isPanning.value = false;
   mode.value = 'preview';
-  resetTransform();
 }
 
 async function refreshEntriesList() {
@@ -551,6 +587,33 @@ function onImagePointerUp(e: PointerEvent) {
 }
 
 function onWindowKeydown(e: KeyboardEvent) {
+  const activeEditable =
+    isEditableKeyTarget(typeof document !== 'undefined' ? document.activeElement : null) ||
+    isEditableKeyTarget(e.target);
+
+  if (!activeEditable && !e.altKey) {
+    if (e.key === '+' || e.key === '=') {
+      e.preventDefault();
+      zoom('in');
+      return;
+    }
+    if (e.key === '-' || e.key === '_') {
+      e.preventDefault();
+      zoom('out');
+      return;
+    }
+    if (e.key === '0') {
+      e.preventDefault();
+      setFit();
+      return;
+    }
+    if (!e.ctrlKey && !e.metaKey && e.key === '1') {
+      e.preventDefault();
+      setActualSize();
+      return;
+    }
+  }
+
   if (mode.value === 'annotate') {
     // AnnotationCanvas handles Esc when mounted; handle Esc if still loading or errored
     if (e.key === 'Escape' && (loading.value || Boolean(errorText.value))) {
@@ -569,18 +632,6 @@ function onWindowKeydown(e: KeyboardEvent) {
   } else if (e.key === 'ArrowRight') {
     e.preventDefault();
     navigate(1);
-  } else if (e.key === '+' || e.key === '=') {
-    e.preventDefault();
-    zoom('in');
-  } else if (e.key === '-') {
-    e.preventDefault();
-    zoom('out');
-  } else if (e.key === '0') {
-    e.preventDefault();
-    setFit();
-  } else if (e.key === '1') {
-    e.preventDefault();
-    setActualSize();
   }
 }
 
@@ -605,12 +656,13 @@ onMounted(async () => {
       'sniplet://history-preview-load',
       async (payload) => {
         const targetId = payload?.id?.trim();
+        const prevMode = mode.value;
         const nextMode = payload?.mode ? normalizePreviewMode(payload.mode) : mode.value;
         await refreshEntriesList();
         mode.value = nextMode;
-        if (targetId) {
+        if (targetId && (targetId !== currentId.value || !imageMap[targetId])) {
           await loadImageById(targetId);
-        } else if (nextMode === 'annotate') {
+        } else if (nextMode === 'annotate' && prevMode !== 'annotate') {
           canvasKey.value += 1;
         }
       },
@@ -679,7 +731,15 @@ onBeforeUnmount(() => {
       <div class="topbar-row-primary" data-tauri-drag-region>
         <div class="topbar-main" data-tauri-drag-region>
           <div class="brand" data-tauri-drag-region>
-            <div class="brand-mark brand-mark-sm" data-tauri-drag-region>S</div>
+            <div class="brand-mark brand-mark-sm" data-tauri-drag-region>
+              <img
+                class="brand-mark-img"
+                :src="snipletIconUrl"
+                alt="Sniplet"
+                draggable="false"
+                data-tauri-drag-region
+              />
+            </div>
             <div class="standalone-meta" data-tauri-drag-region>
               <div
                 id="preview-mode-switch"
@@ -731,7 +791,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div v-if="mode === 'preview'" class="action-bar no-drag">
+          <div class="action-bar no-drag">
             <div class="preview-zoom-group">
               <button
                 id="btn-preview-zoom-out"
@@ -777,49 +837,51 @@ onBeforeUnmount(() => {
               </button>
             </div>
 
-            <span class="topbar-divider" aria-hidden="true" />
+            <template v-if="mode === 'preview'">
+              <span class="topbar-divider" aria-hidden="true" />
 
-            <button
-              id="btn-preview-copy"
-              class="btn btn-sm btn-primary btn-pill"
-              type="button"
-              :disabled="!currentId"
-              @click="handleCopy"
-            >
-              <AppleIcon name="copy" :size="14" />
-              <span>复制</span>
-            </button>
-            <button
-              id="btn-preview-save"
-              class="btn btn-sm"
-              type="button"
-              :disabled="!currentId"
-              @click="handleSave"
-            >
-              <AppleIcon name="save" :size="14" />
-              <span>保存</span>
-            </button>
-            <button
-              id="btn-preview-pin"
-              class="btn btn-sm"
-              type="button"
-              :disabled="!currentId"
-              @click="handlePin"
-            >
-              <AppleIcon name="pin" :size="14" />
-              <span>贴图</span>
-            </button>
-            <button
-              id="btn-preview-delete"
-              class="btn btn-sm btn-icon btn-danger"
-              type="button"
-              title="删除记录"
-              aria-label="删除"
-              :disabled="!currentId"
-              @click="handleDelete"
-            >
-              <AppleIcon name="trash" :size="14" />
-            </button>
+              <button
+                id="btn-preview-copy"
+                class="btn btn-sm btn-primary btn-pill"
+                type="button"
+                :disabled="!currentId"
+                @click="handleCopy"
+              >
+                <AppleIcon name="copy" :size="14" />
+                <span>复制</span>
+              </button>
+              <button
+                id="btn-preview-save"
+                class="btn btn-sm"
+                type="button"
+                :disabled="!currentId"
+                @click="handleSave"
+              >
+                <AppleIcon name="save" :size="14" />
+                <span>保存</span>
+              </button>
+              <button
+                id="btn-preview-pin"
+                class="btn btn-sm"
+                type="button"
+                :disabled="!currentId"
+                @click="handlePin"
+              >
+                <AppleIcon name="pin" :size="14" />
+                <span>贴图</span>
+              </button>
+              <button
+                id="btn-preview-delete"
+                class="btn btn-sm btn-icon btn-danger"
+                type="button"
+                title="删除记录"
+                aria-label="删除"
+                :disabled="!currentId"
+                @click="handleDelete"
+              >
+                <AppleIcon name="trash" :size="14" />
+              </button>
+            </template>
           </div>
         </div>
 
@@ -923,31 +985,46 @@ onBeforeUnmount(() => {
     </template>
 
     <!-- Annotate Mode -->
-    <main v-else class="preview-annotate-body">
-      <div v-if="loading && !imageSrc" class="annotator-state">
-        <div>正在加载高清原图...</div>
-      </div>
-      <div v-else-if="errorText" class="annotator-state error">
-        <div>{{ errorText }}</div>
-        <button v-if="currentId" class="btn btn-sm" type="button" @click="loadImageById(currentId)">
-          重试加载
-        </button>
-      </div>
-      <AnnotationCanvas
-        v-else-if="imageSrc"
-        :key="`${currentId}-${canvasKey}`"
-        :image-url="imageSrc"
-        :image-width="displayWidth"
-        :image-height="displayHeight"
-        :default-format="defaultExportFormat"
-        :busy="annotatorBusy"
-        close-label="返回预览"
-        @copy="handleAnnotatorCopy"
-        @save="handleAnnotatorSave"
-        @pin="handleAnnotatorPin"
-        @close="exitAnnotateMode"
-      />
-    </main>
+    <template v-else>
+      <main ref="annotateBodyRef" class="preview-annotate-body">
+        <div v-if="loading && !imageSrc" class="annotator-state">
+          <div>正在加载高清原图...</div>
+        </div>
+        <div v-else-if="errorText" class="annotator-state error">
+          <div>{{ errorText }}</div>
+          <button v-if="currentId" class="btn btn-sm" type="button" @click="loadImageById(currentId)">
+            重试加载
+          </button>
+        </div>
+        <AnnotationCanvas
+          v-else-if="imageSrc"
+          ref="annotCanvasRef"
+          :key="`${currentId}-${canvasKey}`"
+          :image-url="imageSrc"
+          :image-width="displayWidth"
+          :image-height="displayHeight"
+          :default-format="defaultExportFormat"
+          :busy="annotatorBusy"
+          :zoom-mode="zoomMode"
+          :zoom-scale="zoomScale"
+          :pan-x="panX"
+          :pan-y="panY"
+          close-label="返回预览"
+          @update:zoom-mode="zoomMode = $event"
+          @update:zoom-scale="zoomScale = $event"
+          @update:pan-x="panX = $event"
+          @update:pan-y="panY = $event"
+          @copy="handleAnnotatorCopy"
+          @save="handleAnnotatorSave"
+          @pin="handleAnnotatorPin"
+          @close="exitAnnotateMode"
+        />
+      </main>
+
+      <footer class="preview-statusbar">
+        <span>滚轮缩放 · 点击「抓手」或按住空格/中键拖动图片 · + / - / 1 / 0 快捷缩放 · Esc 返回预览</span>
+      </footer>
+    </template>
   </div>
 
   <div

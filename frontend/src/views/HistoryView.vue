@@ -1,5 +1,17 @@
 <script lang="ts">
-import type { IconName, ThemeMode } from '../types/sniplet';
+import { computed, ref, type Ref } from 'vue';
+import {
+  createSelectionState,
+  formatBatchCopyToast,
+  formatBatchDeleteToast,
+  getOrderedSelectedIds,
+  isSelectionModeActive,
+  pruneSelection,
+  toggleSelectAll,
+  toggleSelectionItem,
+  type HistorySelectionState,
+} from '../lib/history-model';
+import type { HistoryEntry, IconName, TauriErrorLike, ThemeMode } from '../types/sniplet';
 
 export function isInteractiveTitlebarTarget(target: EventTarget | null): boolean {
   if (!target || typeof (target as Element).closest !== 'function') {
@@ -54,18 +66,182 @@ export function formatHotkeyStatusSummary(
   }
   return `${combined} 未注册`;
 }
+
+export interface HistoryBatchControllerOptions {
+  entries: Ref<HistoryEntry[]>;
+  settingsOpen: Ref<boolean>;
+  copyItems: (ids: string[]) => Promise<number>;
+  deleteItems: (ids: string[]) => Promise<number>;
+  onDeletedIds?: (ids: string[]) => void;
+  onToast: (message: string) => void;
+  formatError?: (err: unknown) => string;
+}
+
+export function useHistoryBatchSelection(options: HistoryBatchControllerOptions) {
+  const selectionState = ref<HistorySelectionState>(createSelectionState());
+  const batchDeleteModalOpen = ref(false);
+  const batchBusy = ref(false);
+
+  const fmtError =
+    options.formatError ??
+    ((err: unknown) => {
+      const e = err as TauriErrorLike | undefined;
+      return e?.message || String(err);
+    });
+
+  const isMultiSelectMode = computed(() => isSelectionModeActive(selectionState.value));
+  const selectedCount = computed(() => selectionState.value.selectedIds.size);
+  const orderedSelectedIds = computed(() =>
+    getOrderedSelectedIds(options.entries.value, selectionState.value.selectedIds),
+  );
+  const isAllSelected = computed(
+    () =>
+      options.entries.value.length > 0 && selectedCount.value === options.entries.value.length,
+  );
+
+  function isSelected(id: string): boolean {
+    return selectionState.value.selectedIds.has(id);
+  }
+
+  function enterSelectionMode() {
+    if (options.entries.value.length === 0 || batchBusy.value) return;
+    selectionState.value = {
+      ...selectionState.value,
+      active: true,
+    };
+  }
+
+  function exitSelectionMode() {
+    if (batchBusy.value) return;
+    batchDeleteModalOpen.value = false;
+    selectionState.value = createSelectionState();
+  }
+
+  function toggleSelectionMode() {
+    if (isMultiSelectMode.value) {
+      exitSelectionMode();
+    } else {
+      enterSelectionMode();
+    }
+  }
+
+  function toggleCardSelection(id: string, shiftKey = false) {
+    if (batchBusy.value) return;
+    selectionState.value = toggleSelectionItem(
+      selectionState.value,
+      options.entries.value,
+      id,
+      shiftKey,
+    );
+  }
+
+  function toggleAllSelection() {
+    if (batchBusy.value) return;
+    selectionState.value = toggleSelectAll(selectionState.value, options.entries.value);
+  }
+
+  function pruneByEntries(nextEntries: readonly HistoryEntry[]) {
+    selectionState.value = pruneSelection(selectionState.value, nextEntries);
+    if (selectionState.value.selectedIds.size === 0) {
+      batchDeleteModalOpen.value = false;
+    }
+  }
+
+  function openBatchDeleteModal() {
+    if (batchBusy.value || selectedCount.value === 0) return;
+    batchDeleteModalOpen.value = true;
+  }
+
+  function closeBatchDeleteModal() {
+    if (batchBusy.value) return;
+    batchDeleteModalOpen.value = false;
+  }
+
+  function handleEscapeKey(): boolean {
+    if (options.settingsOpen.value) return false;
+    if (batchDeleteModalOpen.value) {
+      closeBatchDeleteModal();
+      return true;
+    }
+    if (isMultiSelectMode.value) {
+      exitSelectionMode();
+      return true;
+    }
+    return false;
+  }
+
+  async function handleBatchCopy() {
+    const ids = orderedSelectedIds.value;
+    if (ids.length === 0 || batchBusy.value) return;
+    batchBusy.value = true;
+    try {
+      const copied = await options.copyItems(ids);
+      const count = typeof copied === 'number' && copied > 0 ? copied : ids.length;
+      options.onToast(formatBatchCopyToast(count));
+    } catch (err) {
+      options.onToast(`批量复制失败: ${fmtError(err)}`);
+    } finally {
+      batchBusy.value = false;
+    }
+  }
+
+  async function confirmBatchDelete() {
+    const ids = orderedSelectedIds.value;
+    if (ids.length === 0 || batchBusy.value) return;
+    batchBusy.value = true;
+    try {
+      const deleted = await options.deleteItems(ids);
+      const deletedSet = new Set(ids);
+      options.entries.value = options.entries.value.filter((item) => !deletedSet.has(item.id));
+      options.onDeletedIds?.(ids);
+      batchDeleteModalOpen.value = false;
+      selectionState.value = createSelectionState();
+      const count = typeof deleted === 'number' && deleted > 0 ? deleted : ids.length;
+      options.onToast(formatBatchDeleteToast(count));
+    } catch (err) {
+      options.onToast(`批量删除失败: ${fmtError(err)}`);
+    } finally {
+      batchBusy.value = false;
+    }
+  }
+
+  return {
+    selectionState,
+    batchDeleteModalOpen,
+    batchBusy,
+    isMultiSelectMode,
+    selectedCount,
+    orderedSelectedIds,
+    isAllSelected,
+    isSelected,
+    enterSelectionMode,
+    exitSelectionMode,
+    toggleSelectionMode,
+    toggleCardSelection,
+    toggleAllSelection,
+    pruneByEntries,
+    openBatchDeleteModal,
+    closeBatchDeleteModal,
+    handleEscapeKey,
+    handleBatchCopy,
+    confirmBatchDelete,
+  };
+}
 </script>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import { onBeforeUnmount, onMounted, reactive } from 'vue';
 import AppleIcon from '../components/AppleIcon.vue';
 import SettingsPanel from '../components/SettingsPanel.vue';
-import { formatSourceLabel, formatTimestamp } from '../lib/history-model';
+import snipletIconUrl from '../assets/sniplet-icon.png';
+import { formatTimestamp } from '../lib/history-model';
 import { createDefaultSettings, normalizeThemeMode } from '../lib/settings-model';
 import { applyThemeMode, nextThemeMode, useTheme } from '../lib/theme';
 import {
   copyHistoryItem,
+  copyHistoryItems,
   deleteHistoryItem,
+  deleteHistoryItems,
   exitApp,
   getCurrentWindowHandle,
   getHistoryThumbnailDataUrl,
@@ -76,30 +252,17 @@ import {
   openHistoryPreviewWindow,
   pinHistoryItem,
   saveHistoryItem,
-  triggerRegionCapture,
   updateSettings,
 } from '../lib/tauri-bridge';
 import type {
   AppSettings,
-  HistoryEntry,
-  HistorySource,
   LifecycleStatus,
-  TauriErrorLike,
   UpdateSettingsResponse,
 } from '../types/sniplet';
-
-const FILTER_TABS: Array<{ source: HistorySource; label: string }> = [
-  { source: 'all', label: '全部' },
-  { source: 'region', label: '区域' },
-  { source: 'window', label: '窗口' },
-  { source: 'fullscreen', label: '全屏' },
-  { source: 'scroll', label: '滚动' },
-];
 
 const { themeMode } = useTheme();
 
 const entries = ref<HistoryEntry[]>([]);
-const activeSource = ref<HistorySource>('all');
 const thumbMap = reactive<Record<string, string>>({});
 
 const lifecycle = ref<LifecycleStatus | null>(null);
@@ -123,11 +286,49 @@ let unlistenOpenSettings: (() => void) | null = null;
 let unlistenSettingsUpdated: (() => void) | null = null;
 let unlistenHistoryUpdated: (() => void) | null = null;
 
-const filteredEntries = computed(() => {
-  if (!activeSource.value || activeSource.value === 'all') {
-    return entries.value;
-  }
-  return entries.value.filter((item) => item.source === activeSource.value);
+function formatError(err: unknown): string {
+  const e = err as TauriErrorLike | undefined;
+  return e?.message || String(err);
+}
+
+function showToast(msg: string) {
+  toastMessage.value = msg;
+  toastVisible.value = true;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastVisible.value = false;
+  }, 2200);
+}
+
+const {
+  batchDeleteModalOpen,
+  batchBusy,
+  isMultiSelectMode,
+  selectedCount,
+  isAllSelected,
+  isSelected,
+  exitSelectionMode,
+  toggleSelectionMode,
+  toggleCardSelection,
+  toggleAllSelection,
+  pruneByEntries,
+  openBatchDeleteModal,
+  closeBatchDeleteModal,
+  handleEscapeKey,
+  handleBatchCopy,
+  confirmBatchDelete,
+} = useHistoryBatchSelection({
+  entries,
+  settingsOpen,
+  copyItems: copyHistoryItems,
+  deleteItems: deleteHistoryItems,
+  onDeletedIds: (ids) => {
+    for (const id of ids) {
+      delete thumbMap[id];
+    }
+  },
+  onToast: showToast,
+  formatError,
 });
 
 const totalCount = computed(() => entries.value.length);
@@ -162,20 +363,6 @@ const hotkeyStatusClass = computed(() => {
   if (!activeRegionShortcut.value && !activeHistoryShortcut.value) return 'pill';
   return `pill ${lifecycle.value.hotkey_registered ? 'ok' : 'warn'}`;
 });
-
-function formatError(err: unknown): string {
-  const e = err as TauriErrorLike | undefined;
-  return e?.message || String(err);
-}
-
-function showToast(msg: string) {
-  toastMessage.value = msg;
-  toastVisible.value = true;
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    toastVisible.value = false;
-  }, 2200);
-}
 
 async function loadThumbnails(list: HistoryEntry[]) {
   const gen = ++thumbGeneration;
@@ -221,6 +408,7 @@ async function refreshHistory(force = false) {
     const list = await listHistory();
     lastRefreshAt = Date.now();
     entries.value = Array.isArray(list) ? list : [];
+    pruneByEntries(entries.value);
     void loadThumbnails(entries.value);
   } catch (err) {
     showToast(`加载历史失败: ${formatError(err)}`);
@@ -396,19 +584,19 @@ function onWindowResize() {
   void syncWindowMaximizedState();
 }
 
+function onWindowKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') {
+    if (handleEscapeKey()) {
+      e.preventDefault();
+    }
+  }
+}
+
 async function refreshLifecycle() {
   try {
     lifecycle.value = await getLifecycleState();
   } catch {
     // Running outside Tauri host
-  }
-}
-
-async function handleRegionCapture() {
-  try {
-    await triggerRegionCapture();
-  } catch (err) {
-    showToast(`截图失败: ${formatError(err)}`);
   }
 }
 
@@ -420,6 +608,34 @@ async function handleExit() {
   }
 }
 
+function handleCardCheckboxClick(id: string, e: MouseEvent) {
+  if (e.shiftKey) {
+    e.preventDefault();
+  }
+  toggleCardSelection(id, e.shiftKey);
+}
+
+function handleCardClick(id: string, e: MouseEvent) {
+  if (!isMultiSelectMode.value) return;
+  if (e.shiftKey) {
+    e.preventDefault();
+  }
+  toggleCardSelection(id, e.shiftKey);
+}
+
+function handleThumbClick(id: string) {
+  if (isMultiSelectMode.value) return;
+  void handleOpenPreview(id);
+}
+
+function handleThumbKeyActivate(id: string, e: KeyboardEvent) {
+  if (isMultiSelectMode.value) {
+    toggleCardSelection(id, e.shiftKey);
+    return;
+  }
+  void handleOpenPreview(id);
+}
+
 async function handleOpenPreview(id: string) {
   try {
     await openHistoryPreviewWindow(id, 'preview');
@@ -429,6 +645,7 @@ async function handleOpenPreview(id: string) {
 }
 
 async function handleOpenEditor(id: string) {
+  if (isMultiSelectMode.value) return;
   try {
     await openHistoryPreviewWindow(id, 'annotate');
   } catch (err) {
@@ -437,6 +654,7 @@ async function handleOpenEditor(id: string) {
 }
 
 async function handleCopyItem(id: string) {
+  if (isMultiSelectMode.value) return;
   try {
     await copyHistoryItem(id);
     showToast('已复制到剪贴板');
@@ -446,6 +664,7 @@ async function handleCopyItem(id: string) {
 }
 
 async function handleSaveItem(id: string) {
+  if (isMultiSelectMode.value) return;
   try {
     const savedPath = await saveHistoryItem(id, null, null);
     if (savedPath) {
@@ -460,6 +679,7 @@ async function handleSaveItem(id: string) {
 }
 
 async function handlePinItem(id: string) {
+  if (isMultiSelectMode.value) return;
   try {
     await pinHistoryItem(id);
     showToast('已创建置顶贴图');
@@ -469,10 +689,12 @@ async function handlePinItem(id: string) {
 }
 
 async function handleDeleteItem(id: string) {
+  if (isMultiSelectMode.value) return;
   try {
     await deleteHistoryItem(id);
     delete thumbMap[id];
     entries.value = entries.value.filter((item) => item.id !== id);
+    pruneByEntries(entries.value);
     showToast('已删除记录');
   } catch (err) {
     showToast(`删除失败: ${formatError(err)}`);
@@ -482,6 +704,7 @@ async function handleDeleteItem(id: string) {
 onMounted(async () => {
   window.addEventListener('focus', onWindowFocus);
   window.addEventListener('resize', onWindowResize);
+  window.addEventListener('keydown', onWindowKeydown);
   try {
     unlistenOpenSettings = await listenEvent<void>('sniplet://open-settings', () => {
       settingsOpen.value = true;
@@ -508,6 +731,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('focus', onWindowFocus);
   window.removeEventListener('resize', onWindowResize);
+  window.removeEventListener('keydown', onWindowKeydown);
   if (toastTimer) clearTimeout(toastTimer);
   if (unlistenOpenSettings) {
     unlistenOpenSettings();
@@ -530,41 +754,81 @@ onBeforeUnmount(() => {
       <div class="topbar-row-primary" data-tauri-drag-region>
         <div class="topbar-main" data-tauri-drag-region>
           <div class="brand" data-tauri-drag-region>
-            <div class="brand-mark" data-tauri-drag-region>S</div>
+            <div class="brand-mark" data-tauri-drag-region>
+              <img
+                class="brand-mark-img"
+                :src="snipletIconUrl"
+                alt="Sniplet"
+                draggable="false"
+                data-tauri-drag-region
+              />
+            </div>
             <div class="brand-title" data-tauri-drag-region>Sniplet</div>
           </div>
 
           <div
-            id="history-filters"
-            class="segmented-control no-drag"
-            role="tablist"
-            aria-label="截图来源筛选"
+            v-if="isMultiSelectMode"
+            id="batch-action-bar"
+            class="batch-action-bar no-drag"
+            role="toolbar"
+            aria-label="批量操作栏"
           >
             <button
-              v-for="tab in FILTER_TABS"
-              :key="tab.source"
-              class="filter-tab"
-              :class="{ active: activeSource === tab.source }"
-              :data-source="tab.source"
-              role="tab"
-              :aria-selected="activeSource === tab.source"
+              id="btn-batch-select-all"
+              class="btn btn-sm btn-ghost batch-bar-btn"
               type="button"
-              @click="activeSource = tab.source"
+              :disabled="batchBusy || entries.length === 0"
+              @click="toggleAllSelection"
             >
-              {{ tab.label }}
+              {{ isAllSelected ? '取消全选' : '全选' }}
+            </button>
+            <span id="batch-selected-count" class="batch-count-label">
+              已选 {{ selectedCount }} 项
+            </span>
+            <button
+              id="btn-batch-copy"
+              class="btn btn-sm btn-primary btn-pill"
+              type="button"
+              :disabled="selectedCount === 0 || batchBusy"
+              @click="handleBatchCopy"
+            >
+              <AppleIcon name="copy" :size="13" />
+              <span>批量复制</span>
+            </button>
+            <button
+              id="btn-batch-delete"
+              class="btn btn-sm btn-danger btn-pill"
+              type="button"
+              :disabled="selectedCount === 0 || batchBusy"
+              @click="openBatchDeleteModal"
+            >
+              <AppleIcon name="trash" :size="13" />
+              <span>批量删除</span>
+            </button>
+            <button
+              id="btn-batch-cancel"
+              class="btn btn-sm btn-ghost batch-bar-btn"
+              type="button"
+              :disabled="batchBusy"
+              @click="exitSelectionMode"
+            >
+              完成
             </button>
           </div>
 
           <div class="action-bar no-drag">
             <button
-              id="btn-capture-region"
-              class="btn btn-primary btn-pill"
+              id="btn-batch-select"
+              class="btn btn-sm btn-pill batch-toggle-btn"
+              :class="{ active: isMultiSelectMode }"
               type="button"
-              :title="`截图 (${shortcutDisplayText})`"
-              @click="handleRegionCapture"
+              :disabled="entries.length === 0 || batchBusy"
+              :aria-pressed="isMultiSelectMode"
+              title="切换批量选择模式"
+              @click="toggleSelectionMode"
             >
-              <AppleIcon name="crop" :size="15" />
-              <span>截图</span>
+              <AppleIcon name="check" :size="13" />
+              <span>批量选择</span>
             </button>
 
             <span class="topbar-divider" aria-hidden="true" />
@@ -686,31 +950,55 @@ onBeforeUnmount(() => {
     </header>
 
     <main class="history-grid-wrap">
-      <div id="history-grid" class="history-grid">
+      <div id="history-grid" class="history-grid" :class="{ 'is-selecting': isMultiSelectMode }">
         <article
-          v-for="entry in filteredEntries"
+          v-for="entry in entries"
           :key="entry.id"
           class="history-card"
+          :class="{
+            'is-selected': isSelected(entry.id),
+            'is-selecting': isMultiSelectMode,
+          }"
           :data-id="entry.id"
+          @click="handleCardClick(entry.id, $event)"
         >
           <div
             class="history-thumb-box"
             role="button"
             tabindex="0"
-            :title="`点击在独立窗口预览原图 (${entry.width} × ${entry.height})`"
-            @click="handleOpenPreview(entry.id)"
-            @keydown.enter="handleOpenPreview(entry.id)"
-            @keydown.space.prevent="handleOpenPreview(entry.id)"
+            :title="
+              isMultiSelectMode
+                ? isSelected(entry.id)
+                  ? '点击取消选中（支持 Shift 区间选择）'
+                  : '点击选中（支持 Shift 区间选择）'
+                : `点击在独立窗口预览原图 (${entry.width} × ${entry.height})`
+            "
+            @click="handleThumbClick(entry.id)"
+            @keydown.enter="handleThumbKeyActivate(entry.id, $event)"
+            @keydown.space.prevent="handleThumbKeyActivate(entry.id, $event)"
           >
-            <span class="history-source-badge liquid-glass">
-              {{ formatSourceLabel(entry.source) }}
-            </span>
+            <button
+              type="button"
+              class="card-select-checkbox"
+              :class="{ checked: isSelected(entry.id) }"
+              role="checkbox"
+              :aria-checked="isSelected(entry.id)"
+              :aria-label="isSelected(entry.id) ? '取消选择该截图' : '选择该截图'"
+              :title="isSelected(entry.id) ? '取消选择' : '选择（Shift 可多选）'"
+              @click.stop="handleCardCheckboxClick(entry.id, $event)"
+            >
+              <AppleIcon v-if="isSelected(entry.id)" name="check" :size="12" :stroke-width="2.5" />
+            </button>
             <img
               class="history-thumb"
               :src="thumbMap[entry.id] || ''"
               :alt="`截图 ${entry.width}x${entry.height}`"
             />
-            <span class="history-thumb-hover-tag liquid-glass" aria-hidden="true">
+            <span
+              v-if="!isMultiSelectMode"
+              class="history-thumb-hover-tag liquid-glass"
+              aria-hidden="true"
+            >
               <AppleIcon name="zoom-in" :size="12" />
               独立预览
             </span>
@@ -719,13 +1007,14 @@ onBeforeUnmount(() => {
             <span>{{ entry.width }} × {{ entry.height }}</span>
             <span>{{ formatTimestamp(entry.created_at_ms) }}</span>
           </div>
-          <div class="history-actions">
+          <div class="history-actions" :class="{ 'is-dimmed': isMultiSelectMode }">
             <div class="history-actions-primary">
               <button
                 type="button"
                 class="card-action-btn primary"
                 title="复制到剪贴板"
-                @click="handleCopyItem(entry.id)"
+                :disabled="isMultiSelectMode"
+                @click.stop="handleCopyItem(entry.id)"
               >
                 <AppleIcon name="copy" :size="13" />
                 <span>复制</span>
@@ -734,7 +1023,8 @@ onBeforeUnmount(() => {
                 type="button"
                 class="card-action-btn"
                 title="在独立窗口中标注"
-                @click="handleOpenEditor(entry.id)"
+                :disabled="isMultiSelectMode"
+                @click.stop="handleOpenEditor(entry.id)"
               >
                 <AppleIcon name="brush" :size="13" />
                 <span>标注</span>
@@ -746,7 +1036,8 @@ onBeforeUnmount(() => {
                 class="card-action-btn icon-only"
                 title="保存到文件"
                 aria-label="保存"
-                @click="handleSaveItem(entry.id)"
+                :disabled="isMultiSelectMode"
+                @click.stop="handleSaveItem(entry.id)"
               >
                 <AppleIcon name="save" :size="14" />
               </button>
@@ -755,7 +1046,8 @@ onBeforeUnmount(() => {
                 class="card-action-btn icon-only"
                 title="置顶贴图"
                 aria-label="贴图"
-                @click="handlePinItem(entry.id)"
+                :disabled="isMultiSelectMode"
+                @click.stop="handlePinItem(entry.id)"
               >
                 <AppleIcon name="pin" :size="14" />
               </button>
@@ -764,7 +1056,8 @@ onBeforeUnmount(() => {
                 class="card-action-btn icon-only danger"
                 title="删除记录"
                 aria-label="删除"
-                @click="handleDeleteItem(entry.id)"
+                :disabled="isMultiSelectMode"
+                @click.stop="handleDeleteItem(entry.id)"
               >
                 <AppleIcon name="trash" :size="14" />
               </button>
@@ -773,16 +1066,60 @@ onBeforeUnmount(() => {
         </article>
       </div>
 
-      <div id="history-empty" class="empty-state" :class="{ hidden: filteredEntries.length > 0 }">
+      <div id="history-empty" class="empty-state" :class="{ hidden: entries.length > 0 }">
         <div class="empty-state-icon" aria-hidden="true">
           <AppleIcon name="crop" :size="24" />
         </div>
         <div class="empty-state-title">暂无截图记录</div>
         <div class="brand-sub">
-          按 {{ shortcutDisplayText }} 或点击上方「截图」开始，完成复制、保存或贴图后将自动收录于此。
+          按 {{ shortcutDisplayText }} 开始截图，完成复制、保存或贴图后将自动收录于此。
         </div>
       </div>
     </main>
+  </div>
+
+  <div
+    v-if="batchDeleteModalOpen"
+    class="batch-modal-backdrop"
+    @click.self="closeBatchDeleteModal"
+  >
+    <div
+      id="batch-delete-modal"
+      class="batch-modal liquid-glass-elevated"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="batch-delete-modal-title"
+    >
+      <div class="batch-modal-icon" aria-hidden="true">
+        <AppleIcon name="trash" :size="22" />
+      </div>
+      <h2 id="batch-delete-modal-title" class="batch-modal-title">
+        确认删除选中的 {{ selectedCount }} 张截图？
+      </h2>
+      <p class="batch-modal-subtitle">
+        删除后将从历史记录和本地缓存中永久移除，无法恢复。
+      </p>
+      <div class="batch-modal-actions">
+        <button
+          id="btn-batch-delete-cancel"
+          type="button"
+          class="btn batch-modal-btn"
+          :disabled="batchBusy"
+          @click="closeBatchDeleteModal"
+        >
+          取消
+        </button>
+        <button
+          id="btn-batch-delete-confirm"
+          type="button"
+          class="btn batch-modal-btn batch-modal-btn-danger"
+          :disabled="batchBusy"
+          @click="confirmBatchDelete"
+        >
+          删除 {{ selectedCount }} 张
+        </button>
+      </div>
+    </div>
   </div>
 
   <SettingsPanel
@@ -801,3 +1138,262 @@ onBeforeUnmount(() => {
     {{ toastMessage }}
   </div>
 </template>
+
+<style scoped>
+/* ---------- Batch Action Bar in Topbar ---------- */
+.batch-action-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--segment-bg);
+  border: 1px solid var(--color-border);
+  max-width: 100%;
+  flex-wrap: wrap;
+  animation: batch-bar-in 180ms var(--ease-apple);
+}
+
+@keyframes batch-bar-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.batch-bar-btn {
+  border-radius: var(--radius-pill);
+  color: var(--color-ink-primary);
+}
+
+.batch-count-label {
+  padding: 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-ink-primary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.batch-toggle-btn {
+  height: 30px;
+  padding: 0 11px;
+  font-size: 12px;
+}
+
+:global(.dark) .batch-toggle-btn.active,
+:global([data-theme='dark']) .batch-toggle-btn.active {
+  background: #2c2c2e;
+  border-color: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+:global(.dark) .batch-toggle-btn.active:hover:not(:disabled),
+:global([data-theme='dark']) .batch-toggle-btn.active:hover:not(:disabled) {
+  background: #3a3a3c;
+  border-color: rgba(255, 255, 255, 0.34);
+  color: #ffffff;
+}
+
+/* ---------- Card Multi-Select Checkbox & Selected Highlight ---------- */
+.card-select-checkbox {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 3;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--color-border-strong);
+  background: var(--glass-bg-elevated);
+  backdrop-filter: blur(12px) saturate(160%);
+  -webkit-backdrop-filter: blur(12px) saturate(160%);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transform: scale(0.9);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
+  transition:
+    opacity var(--duration-ui) var(--ease-apple),
+    transform var(--duration-ui) var(--ease-apple),
+    background-color var(--duration-ui) var(--ease-apple),
+    border-color var(--duration-ui) var(--ease-apple),
+    box-shadow var(--duration-ui) var(--ease-apple);
+}
+
+.history-card:hover .card-select-checkbox,
+.card-select-checkbox:focus-visible,
+.history-card.is-selected .card-select-checkbox,
+.history-grid.is-selecting .card-select-checkbox {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.card-select-checkbox:hover {
+  border-color: var(--color-apple-blue);
+  transform: scale(1.06);
+}
+
+.card-select-checkbox:active {
+  transform: scale(0.94);
+}
+
+.card-select-checkbox:focus-visible {
+  outline: 2px solid var(--color-apple-blue);
+  outline-offset: 2px;
+}
+
+.card-select-checkbox.checked {
+  background: var(--color-apple-blue);
+  border-color: var(--color-apple-blue);
+  box-shadow: 0 2px 8px rgba(0, 102, 204, 0.35);
+}
+
+.history-card.is-selecting {
+  cursor: pointer;
+}
+
+.history-card.is-selecting .history-thumb-box {
+  cursor: pointer;
+}
+
+.history-card.is-selected {
+  border-color: var(--color-apple-blue);
+  box-shadow: 0 0 0 2px var(--color-apple-blue);
+  background: var(--color-surface);
+  background-image: linear-gradient(var(--color-apple-blue-soft), var(--color-apple-blue-soft));
+}
+
+.history-card.is-selected:hover {
+  border-color: var(--color-apple-blue);
+}
+
+.history-card.is-selected .history-thumb-box::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--color-apple-blue-soft);
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.history-actions.is-dimmed {
+  opacity: 0.42;
+  pointer-events: none;
+  transition: opacity var(--duration-ui) var(--ease-apple);
+}
+
+.history-actions.is-dimmed .card-action-btn:disabled {
+  cursor: pointer;
+}
+
+/* ---------- Batch Delete Confirmation Modal (Apple Liquid Glass) ---------- */
+.batch-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: var(--scrim-bg);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  animation: batch-backdrop-in 160ms var(--ease-apple);
+}
+
+@keyframes batch-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.batch-modal {
+  width: min(360px, calc(100vw - 40px));
+  padding: 24px 22px 20px;
+  border-radius: var(--radius-modal);
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  animation: batch-modal-in 200ms var(--ease-apple);
+}
+
+@keyframes batch-modal-in {
+  from {
+    opacity: 0;
+    transform: scale(0.95) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.batch-modal-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+  display: grid;
+  place-items: center;
+  margin-bottom: 14px;
+}
+
+.batch-modal-title {
+  margin: 0 0 8px;
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+  color: var(--color-ink-primary);
+}
+
+.batch-modal-subtitle {
+  margin: 0 0 20px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--color-ink-secondary);
+}
+
+.batch-modal-actions {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.batch-modal-btn {
+  height: 36px;
+  border-radius: var(--radius-control);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.batch-modal-btn-danger {
+  background: var(--color-danger);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.batch-modal-btn-danger:hover:not(:disabled) {
+  background: var(--color-danger);
+  border-color: transparent;
+  filter: brightness(1.08);
+  color: #ffffff;
+}
+</style>

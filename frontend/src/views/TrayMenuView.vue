@@ -123,7 +123,7 @@ onBeforeUnmount(() => {
     >
       <span class="tray-menu-item-main">
         <AppleIcon name="fit" :size="15" />
-        <span>打开截图历史板</span>
+        <span>剪切板</span>
       </span>
       <kbd v-if="openHistoryShortcut" class="tray-menu-kbd">{{ openHistoryShortcut }}</kbd>
     </button>

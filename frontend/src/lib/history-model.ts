@@ -68,7 +68,140 @@ export class HistoryBoardModel {
     return this.entries;
   }
 
+  removeByIds(ids: readonly string[]): HistoryEntry[] {
+    const removeSet = new Set(ids);
+    this.entries = this.entries.filter((item) => !removeSet.has(item.id));
+    return this.entries;
+  }
+
   count(): number {
     return this.entries.length;
   }
+}
+
+export interface HistorySelectionState {
+  active: boolean;
+  selectedIds: Set<string>;
+  anchorId: string | null;
+}
+
+export function createSelectionState(): HistorySelectionState {
+  return {
+    active: false,
+    selectedIds: new Set<string>(),
+    anchorId: null,
+  };
+}
+
+export function isSelectionModeActive(state: HistorySelectionState): boolean {
+  return state.active || state.selectedIds.size > 0;
+}
+
+export function toggleSelectionItem(
+  state: HistorySelectionState,
+  entries: readonly HistoryEntry[],
+  id: string,
+  shiftKey = false,
+): HistorySelectionState {
+  const clickedIndex = entries.findIndex((entry) => entry.id === id);
+  if (clickedIndex < 0) return state;
+
+  const nextSelected = new Set(state.selectedIds);
+
+  if (shiftKey && state.anchorId) {
+    const anchorIndex = entries.findIndex((entry) => entry.id === state.anchorId);
+    if (anchorIndex >= 0) {
+      const start = Math.min(anchorIndex, clickedIndex);
+      const end = Math.max(anchorIndex, clickedIndex);
+      for (let i = start; i <= end; i++) {
+        nextSelected.add(entries[i].id);
+      }
+      return {
+        active: true,
+        selectedIds: nextSelected,
+        anchorId: state.anchorId,
+      };
+    }
+  }
+
+  if (nextSelected.has(id)) {
+    nextSelected.delete(id);
+  } else {
+    nextSelected.add(id);
+  }
+
+  return {
+    active: true,
+    selectedIds: nextSelected,
+    anchorId: id,
+  };
+}
+
+export function toggleSelectAll(
+  state: HistorySelectionState,
+  entries: readonly HistoryEntry[],
+): HistorySelectionState {
+  if (entries.length === 0) {
+    return createSelectionState();
+  }
+  const allSelected = entries.every((entry) => state.selectedIds.has(entry.id));
+  if (allSelected) {
+    return {
+      active: true,
+      selectedIds: new Set<string>(),
+      anchorId: null,
+    };
+  }
+  return {
+    active: true,
+    selectedIds: new Set(entries.map((entry) => entry.id)),
+    anchorId: entries[entries.length - 1]?.id ?? null,
+  };
+}
+
+export function pruneSelection(
+  state: HistorySelectionState,
+  entries: readonly HistoryEntry[],
+): HistorySelectionState {
+  if (entries.length === 0) {
+    return createSelectionState();
+  }
+  const validIds = new Set(entries.map((entry) => entry.id));
+  const nextSelected = new Set<string>();
+  for (const id of state.selectedIds) {
+    if (validIds.has(id)) {
+      nextSelected.add(id);
+    }
+  }
+  const nextAnchor = state.anchorId && validIds.has(state.anchorId) ? state.anchorId : null;
+  return {
+    active: state.active,
+    selectedIds: nextSelected,
+    anchorId: nextAnchor,
+  };
+}
+
+export function getOrderedSelectedIds(
+  entries: readonly HistoryEntry[],
+  selectedIds: ReadonlySet<string>,
+): string[] {
+  if (selectedIds.size === 0 || entries.length === 0) return [];
+  const ordered: string[] = [];
+  for (const entry of entries) {
+    if (selectedIds.has(entry.id)) {
+      ordered.push(entry.id);
+    }
+  }
+  return ordered;
+}
+
+export function formatBatchCopyToast(count: number): string {
+  if (count <= 1) {
+    return '已复制到剪贴板';
+  }
+  return `已复制 ${count} 张截图，可直接粘贴到微信或文件夹`;
+}
+
+export function formatBatchDeleteToast(count: number): string {
+  return `已删除 ${count} 张截图`;
 }

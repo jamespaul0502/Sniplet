@@ -23,6 +23,8 @@ const props = withDefaults(
     busy?: boolean;
     exportDisabled?: boolean;
     showScrollAction?: boolean;
+    showPanTool?: boolean;
+    panMode?: boolean;
     closeLabel?: string;
     showCloseText?: boolean;
     withOverlayIds?: boolean;
@@ -33,6 +35,8 @@ const props = withDefaults(
     busy: false,
     exportDisabled: false,
     showScrollAction: false,
+    showPanTool: false,
+    panMode: false,
     closeLabel: '取消',
     showCloseText: false,
     withOverlayIds: false,
@@ -41,6 +45,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   (e: 'tool-click', tool: ToolKind): void;
+  (e: 'toggle-pan'): void;
   (e: 'update-rect', patch: Partial<PerToolSettings['rect']>): void;
   (e: 'update-arrow', patch: Partial<PerToolSettings['arrow']>): void;
   (e: 'update-brush', patch: Partial<PerToolSettings['brush']>): void;
@@ -75,7 +80,7 @@ const BRUSH_TIP_SHAPES: Array<{ shape: BrushTipShape; icon: IconName; label: str
 
 const DOT_CLASSES = ['dot-sm', 'dot-md', 'dot-lg'] as const;
 
-const showSubbar = computed(() => props.subbarOpen && props.activeTool !== null);
+const showSubbar = computed(() => !props.panMode && props.subbarOpen && props.activeTool !== null);
 
 const activeColor = computed(() => {
   switch (props.activeTool) {
@@ -183,25 +188,40 @@ function isLightColor(hex: string): boolean {
     class="toolbar-stack"
     :class="{ 'subbar-above': subbarPlacement === 'above' }"
   >
-    <!-- Row 1: Sleek icon-first Apple Liquid Glass Primary Dock -->
+    <!-- Row 1: Sleek icon-first Apple White Primary Dock -->
     <div
-      class="toolbar-primary liquid-glass"
+      class="toolbar-primary apple-white-toolbar"
       role="toolbar"
       aria-label="标注与导出工具栏"
     >
-      <!-- Group 1: 6 drawing tools -->
+      <!-- Group 1: Pan (optional) + 6 drawing tools -->
       <div class="toolbar-group">
+        <button
+          v-if="showPanTool"
+          id="btn-toolbar-pan"
+          class="toolbar-icon-btn tool-btn"
+          :class="{ active: panMode }"
+          data-tool="pan"
+          type="button"
+          :disabled="busy"
+          title="拖动图片 (H / 空格)"
+          aria-label="拖动图片"
+          :aria-pressed="panMode"
+          @click="emit('toggle-pan')"
+        >
+          <AppleIcon name="hand" :size="15" />
+        </button>
         <button
           v-for="tool in TOOLS"
           :key="tool.kind"
           class="toolbar-icon-btn tool-btn"
-          :class="{ active: activeTool === tool.kind }"
+          :class="{ active: !panMode && activeTool === tool.kind }"
           :data-tool="tool.kind"
           type="button"
           :disabled="busy"
           :title="tool.label"
           :aria-label="tool.label"
-          :aria-pressed="activeTool === tool.kind"
+          :aria-pressed="!panMode && activeTool === tool.kind"
           @click="emit('tool-click', tool.kind)"
         >
           <AppleIcon :name="tool.icon" :size="15" />
@@ -334,7 +354,7 @@ function isLightColor(hex: string): boolean {
     <!-- Row 2: Contextual Sub-Bar (shown when a tool is expanded) -->
     <div
       v-if="showSubbar"
-      class="toolbar-subbar liquid-glass"
+      class="toolbar-subbar apple-white-toolbar"
       role="group"
       aria-label="工具属性设置"
     >

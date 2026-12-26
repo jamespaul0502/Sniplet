@@ -1,3 +1,100 @@
+<script lang="ts">
+import type { Point } from '../types/sniplet';
+
+export const ANNOT_MIN_ZOOM = 0.1;
+export const ANNOT_MAX_ZOOM = 8;
+export const ANNOT_ZOOM_STEP = 1.25;
+
+export function clampCanvasZoom(scale: number): number {
+  if (!Number.isFinite(scale) || scale <= 0) return 1;
+  const clamped = Math.min(ANNOT_MAX_ZOOM, Math.max(ANNOT_MIN_ZOOM, scale));
+  return Math.round(clamped * 100) / 100;
+}
+
+export function stepCanvasZoom(
+  current: number,
+  direction: 'in' | 'out',
+  factor = ANNOT_ZOOM_STEP,
+): number {
+  const safeCurrent = Number.isFinite(current) && current > 0 ? current : 1;
+  const next = direction === 'in' ? safeCurrent * factor : safeCurrent / factor;
+  return clampCanvasZoom(next);
+}
+
+export function computeCanvasDisplayDimensions(params: {
+  naturalWidth: number;
+  naturalHeight: number;
+  fitWidth: number;
+  fitHeight: number;
+  zoomMode: 'fit' | 'custom';
+  zoomScale: number;
+}): { width: number; height: number } {
+  const natW = Math.max(1, params.naturalWidth);
+  const natH = Math.max(1, params.naturalHeight);
+  if (params.zoomMode === 'custom') {
+    const scale = clampCanvasZoom(params.zoomScale);
+    return {
+      width: Math.max(1, Math.round(natW * scale)),
+      height: Math.max(1, Math.round(natH * scale)),
+    };
+  }
+  return {
+    width: Math.max(1, Math.round(params.fitWidth > 0 ? params.fitWidth : natW)),
+    height: Math.max(1, Math.round(params.fitHeight > 0 ? params.fitHeight : natH)),
+  };
+}
+
+export function computeAnchoredZoomPan(params: {
+  oldScale: number;
+  newScale: number;
+  oldPanX: number;
+  oldPanY: number;
+  cursorX: number;
+  cursorY: number;
+  stageCenterX: number;
+  stageCenterY: number;
+}): { panX: number; panY: number } {
+  const safeOld = Number.isFinite(params.oldScale) && params.oldScale > 0 ? params.oldScale : 1;
+  const safeNew = Number.isFinite(params.newScale) && params.newScale > 0 ? params.newScale : safeOld;
+  const ratio = safeNew / safeOld;
+  const offsetX = params.cursorX - params.stageCenterX;
+  const offsetY = params.cursorY - params.stageCenterY;
+  return {
+    panX: Math.round((params.oldPanX * ratio + offsetX * (1 - ratio)) * 100) / 100 || 0,
+    panY: Math.round((params.oldPanY * ratio + offsetY * (1 - ratio)) * 100) / 100 || 0,
+  };
+}
+
+export function mapClientToCanvasPoint(
+  clientX: number,
+  clientY: number,
+  canvasRect: { left: number; top: number; width: number; height: number },
+  canvasWidth: number,
+  canvasHeight: number,
+): Point {
+  if (canvasRect.width <= 0 || canvasRect.height <= 0) return { x: 0, y: 0 };
+  const px = Math.round((clientX - canvasRect.left) * (canvasWidth / canvasRect.width));
+  const py = Math.round((clientY - canvasRect.top) * (canvasHeight / canvasRect.height));
+  return {
+    x: Math.max(0, Math.min(canvasWidth, px)),
+    y: Math.max(0, Math.min(canvasHeight, py)),
+  };
+}
+
+export function isTextInputElement(el: EventTarget | null | undefined): boolean {
+  if (!el || typeof el !== 'object') return false;
+  const node = el as HTMLElement;
+  const tag = typeof node.tagName === 'string' ? node.tagName.toUpperCase() : '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (node.isContentEditable) return true;
+  if (typeof node.getAttribute === 'function') {
+    const ce = node.getAttribute('contenteditable');
+    if (ce === '' || ce === 'true') return true;
+  }
+  return false;
+}
+</script>
+
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import AnnotationToolbars from './AnnotationToolbars.vue';
@@ -25,7 +122,6 @@ import type {
   AnnotationOp,
   BackendAnnotationOp,
   ExportFormat,
-  Point,
   ToolKind,
 } from '../types/sniplet';
 
@@ -37,11 +133,19 @@ const props = withDefaults(
     defaultFormat?: ExportFormat;
     busy?: boolean;
     closeLabel?: string;
+    zoomMode?: 'fit' | 'custom';
+    zoomScale?: number;
+    panX?: number;
+    panY?: number;
   }>(),
   {
     defaultFormat: 'png',
     busy: false,
     closeLabel: '关闭',
+    zoomMode: 'fit',
+    zoomScale: 1,
+    panX: 0,
+    panY: 0,
   },
 );
 
@@ -50,6 +154,10 @@ const emit = defineEmits<{
   (e: 'save', ops: BackendAnnotationOp[], format: ExportFormat): void;
   (e: 'pin', ops: BackendAnnotationOp[]): void;
   (e: 'close'): void;
+  (e: 'update:zoomMode', value: 'fit' | 'custom'): void;
+  (e: 'update:zoomScale', value: number): void;
+  (e: 'update:panX', value: number): void;
+  (e: 'update:panY', value: number): void;
 }>();
 
 const stageRef = ref<HTMLDivElement | null>(null);
@@ -74,6 +182,15 @@ const displayWidth = ref(0);
 const displayHeight = ref(0);
 const imageLoaded = ref(false);
 
+// Zoom & Pan state (controlled via props + emits, with internal fallback)
+const localZoomMode = ref<'fit' | 'custom'>(props.zoomMode);
+const localZoomScale = ref<number>(clampCanvasZoom(props.zoomScale));
+const localPanX = ref<number>(Number.isFinite(props.panX) ? props.panX : 0);
+const localPanY = ref<number>(Number.isFinite(props.panY) ? props.panY : 0);
+const panMode = ref(false);
+const spacePressed = ref(false);
+const isPanningCanvas = ref(false);
+
 const textInputVisible = ref(false);
 const textInputValue = ref('');
 const textInputStyle = ref<Record<string, string>>({});
@@ -85,28 +202,100 @@ let draftOp: AnnotationOp | null = null;
 let dragStart: Point | null = null;
 let pendingTextPos: Point | null = null;
 let editingTextOpIndex = -1;
+let activeInlineTextColor = toolSettings.value.text.color;
+let activeInlineTextCanvasFs = toolSettings.value.text.fontSize;
 let isTransformingOp = false;
 let transformHandle: TransformHandle | null = null;
 let transformOriginalOp: AnnotationOp | null = null;
 let transformPreviewOp: AnnotationOp | null = null;
+let panPointerId: number | null = null;
+let panStartClientX = 0;
+let panStartClientY = 0;
+let panOriginX = 0;
+let panOriginY = 0;
 let rafRenderId = 0;
 let resizeObserver: ResizeObserver | null = null;
 
 const hasSelection = computed(() => selectedOpIndex.value >= 0);
 
+const isPanActive = computed(() => panMode.value || spacePressed.value);
+
+const effectiveCursor = computed(() => {
+  if (isPanningCanvas.value) return 'grabbing';
+  if (isPanActive.value) return 'grab';
+  return canvasCursor.value;
+});
+
 const canvasStyle = computed(() => {
+  const dims = computeCanvasDisplayDimensions({
+    naturalWidth: naturalWidth.value,
+    naturalHeight: naturalHeight.value,
+    fitWidth: displayWidth.value,
+    fitHeight: displayHeight.value,
+    zoomMode: localZoomMode.value,
+    zoomScale: localZoomScale.value,
+  });
   const style: Record<string, string> = {
-    cursor: canvasCursor.value,
+    cursor: effectiveCursor.value,
   };
-  if (displayWidth.value > 0 && displayHeight.value > 0) {
-    style.width = `${displayWidth.value}px`;
-    style.height = `${displayHeight.value}px`;
+  if (dims.width > 0 && dims.height > 0) {
+    style.width = `${dims.width}px`;
+    style.height = `${dims.height}px`;
+  }
+  if (localZoomMode.value === 'custom') {
+    style.maxWidth = 'none';
+    style.maxHeight = 'none';
+    style.flexShrink = '0';
+    style.transform = `translate3d(${localPanX.value}px, ${localPanY.value}px, 0)`;
+  } else {
+    style.transform = 'translate3d(0, 0, 0)';
   }
   return style;
 });
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
+}
+
+function setZoomTransform(next: {
+  zoomMode: 'fit' | 'custom';
+  zoomScale: number;
+  panX: number;
+  panY: number;
+}) {
+  const clampedScale = clampCanvasZoom(next.zoomScale);
+  const nextPanX = next.zoomMode === 'fit' ? 0 : Math.round(next.panX * 100) / 100 || 0;
+  const nextPanY = next.zoomMode === 'fit' ? 0 : Math.round(next.panY * 100) / 100 || 0;
+  localZoomMode.value = next.zoomMode;
+  localZoomScale.value = clampedScale;
+  localPanX.value = nextPanX;
+  localPanY.value = nextPanY;
+  emit('update:zoomMode', next.zoomMode);
+  emit('update:zoomScale', clampedScale);
+  emit('update:panX', nextPanX);
+  emit('update:panY', nextPanY);
+}
+
+function getFitScale(): number {
+  const natW = Math.max(1, naturalWidth.value);
+  const canvas = canvasRef.value;
+  if (canvas) {
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width > 0) {
+      return clampCanvasZoom(rect.width / natW);
+    }
+  }
+  if (displayWidth.value > 0) {
+    return clampCanvasZoom(displayWidth.value / natW);
+  }
+  return 1;
+}
+
+function getEffectiveZoom(): number {
+  if (localZoomMode.value === 'custom') {
+    return localZoomScale.value;
+  }
+  return getFitScale();
 }
 
 function getCanvasToCssScale(): number {
@@ -118,27 +307,26 @@ function getCanvasToCssScale(): number {
 }
 
 function getHandleRadius(): number {
-  return Math.max(6, Math.round(7 * getCanvasToCssScale()));
+  return Math.max(2, Math.round(7 * getCanvasToCssScale()));
 }
 
 function clientToCanvasPoint(clientX: number, clientY: number): Point {
   const canvas = canvasRef.value;
   if (!canvas) return { x: 0, y: 0 };
-  const rect = canvas.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
-  const px = Math.round((clientX - rect.left) * (canvas.width / rect.width));
-  const py = Math.round((clientY - rect.top) * (canvas.height / rect.height));
-  return {
-    x: clamp(px, 0, canvas.width),
-    y: clamp(py, 0, canvas.height),
-  };
+  return mapClientToCanvasPoint(
+    clientX,
+    clientY,
+    canvas.getBoundingClientRect(),
+    canvas.width,
+    canvas.height,
+  );
 }
 
 function updateCanvasFitSize() {
   const stage = stageRef.value;
   if (!stage) return;
-  const padX = 24;
-  const padY = 24;
+  const padX = 32;
+  const padY = 32;
   const availW = Math.max(64, stage.clientWidth - padX);
   const availH = Math.max(64, stage.clientHeight - padY);
   const imgW = Math.max(1, naturalWidth.value);
@@ -177,10 +365,27 @@ function syncUndoRedo() {
 }
 
 function onToolClick(kind: ToolKind) {
+  if (panMode.value) {
+    panMode.value = false;
+    activeTool.value = kind;
+    subbarOpen.value = true;
+    return;
+  }
   if (activeTool.value === kind) {
     subbarOpen.value = !subbarOpen.value;
   } else {
     activeTool.value = kind;
+    subbarOpen.value = true;
+  }
+}
+
+function onTogglePan() {
+  commitInlineText(true);
+  resetDragState();
+  panMode.value = !panMode.value;
+  if (panMode.value) {
+    subbarOpen.value = false;
+  } else if (activeTool.value !== null) {
     subbarOpen.value = true;
   }
 }
@@ -248,11 +453,9 @@ function onUpdateBrush(patch: Partial<PerToolSettings['brush']>) {
 function onUpdateText(patch: Partial<PerToolSettings['text']>) {
   patchToolSettings('text', patch);
   if (textInputVisible.value) {
-    textInputStyle.value = {
-      ...textInputStyle.value,
-      color: toolSettings.value.text.color,
-      fontSize: `${computeInlineCssFontSize(toolSettings.value.text.fontSize)}px`,
-    };
+    activeInlineTextColor = toolSettings.value.text.color;
+    activeInlineTextCanvasFs = toolSettings.value.text.fontSize;
+    updateInlineTextPosition();
   }
   applySelectedOpUpdate((op) => {
     if (op.kind !== 'text') return null;
@@ -319,7 +522,30 @@ function scheduleRender() {
 
 function computeInlineCssFontSize(canvasFontSize: number): number {
   const scale = getCanvasToCssScale();
-  return Math.max(12, Math.round(canvasFontSize / Math.max(0.25, scale)));
+  return Math.max(12, Math.round(canvasFontSize / Math.max(0.125, scale)));
+}
+
+function updateInlineTextPosition() {
+  if (!textInputVisible.value || !pendingTextPos) return;
+  const canvas = canvasRef.value;
+  const stage = stageRef.value;
+  if (!canvas || !stage) return;
+  const canvasRect = canvas.getBoundingClientRect();
+  const stageRect = stage.getBoundingClientRect();
+  const cx =
+    canvasRect.left -
+    stageRect.left +
+    pendingTextPos.x * (canvasRect.width / Math.max(1, canvas.width));
+  const cy =
+    canvasRect.top -
+    stageRect.top +
+    pendingTextPos.y * (canvasRect.height / Math.max(1, canvas.height));
+  textInputStyle.value = {
+    left: `${clamp(cx, 8, Math.max(8, stageRect.width - 180))}px`,
+    top: `${clamp(cy, 8, Math.max(8, stageRect.height - 40))}px`,
+    color: activeInlineTextColor,
+    fontSize: `${computeInlineCssFontSize(activeInlineTextCanvasFs)}px`,
+  };
 }
 
 function openInlineTextEditor(
@@ -332,20 +558,14 @@ function openInlineTextEditor(
   const canvas = canvasRef.value;
   const stage = stageRef.value;
   if (!canvas || !stage) return;
+  spacePressed.value = false;
   pendingTextPos = pt;
   editingTextOpIndex = editIndex;
-  const canvasRect = canvas.getBoundingClientRect();
-  const stageRect = stage.getBoundingClientRect();
-  const cx = canvasRect.left - stageRect.left + pt.x * (canvasRect.width / Math.max(1, canvas.width));
-  const cy = canvasRect.top - stageRect.top + pt.y * (canvasRect.height / Math.max(1, canvas.height));
+  activeInlineTextColor = colorCss;
+  activeInlineTextCanvasFs = canvasFs;
   textInputValue.value = initialText;
-  textInputStyle.value = {
-    left: `${clamp(cx, 8, Math.max(8, stageRect.width - 180))}px`,
-    top: `${clamp(cy, 8, Math.max(8, stageRect.height - 40))}px`,
-    color: colorCss,
-    fontSize: `${computeInlineCssFontSize(canvasFs)}px`,
-  };
   textInputVisible.value = true;
+  updateInlineTextPosition();
   nextTick(() => {
     textInputRef.value?.focus();
     if (initialText) {
@@ -430,8 +650,118 @@ function syncMaskBrushBbox(op: Extract<AnnotationOp, { kind: 'mosaic' | 'blur' }
   op.height = Math.max(1, Math.round(maxY - minY + ry * 2));
 }
 
+function onStageWheel(e: WheelEvent) {
+  if (!imageLoaded.value || e.deltaY === 0) return;
+  e.preventDefault();
+  const direction: 'in' | 'out' = e.deltaY < 0 ? 'in' : 'out';
+  const oldScale = getEffectiveZoom();
+  const newScale = stepCanvasZoom(oldScale, direction);
+  const oldPanX = localZoomMode.value === 'custom' ? localPanX.value : 0;
+  const oldPanY = localZoomMode.value === 'custom' ? localPanY.value : 0;
+
+  let nextPanX = oldPanX;
+  let nextPanY = oldPanY;
+  const stage = stageRef.value;
+  if (stage) {
+    const stageRect = stage.getBoundingClientRect();
+    if (stageRect.width > 0 && stageRect.height > 0) {
+      const anchored = computeAnchoredZoomPan({
+        oldScale,
+        newScale,
+        oldPanX,
+        oldPanY,
+        cursorX: e.clientX,
+        cursorY: e.clientY,
+        stageCenterX: stageRect.left + stageRect.width / 2,
+        stageCenterY: stageRect.top + stageRect.height / 2,
+      });
+      nextPanX = anchored.panX;
+      nextPanY = anchored.panY;
+    }
+  }
+
+  setZoomTransform({
+    zoomMode: 'custom',
+    zoomScale: newScale,
+    panX: nextPanX,
+    panY: nextPanY,
+  });
+}
+
+function onStageMouseDown(e: MouseEvent) {
+  // Prevent browser middle-click autoscroll indicator
+  if (e.button === 1) {
+    e.preventDefault();
+  }
+}
+
+function startCanvasPan(e: PointerEvent) {
+  const currentScale = getEffectiveZoom();
+  if (localZoomMode.value !== 'custom') {
+    setZoomTransform({
+      zoomMode: 'custom',
+      zoomScale: currentScale,
+      panX: 0,
+      panY: 0,
+    });
+  }
+  isPanningCanvas.value = true;
+  panPointerId = e.pointerId;
+  panStartClientX = e.clientX;
+  panStartClientY = e.clientY;
+  panOriginX = localPanX.value;
+  panOriginY = localPanY.value;
+  stageRef.value?.setPointerCapture?.(e.pointerId);
+}
+
+function endCanvasPan(pointerId?: number) {
+  if (!isPanningCanvas.value) return;
+  if (pointerId !== undefined && panPointerId !== null && pointerId !== panPointerId) return;
+  const capturedId = panPointerId;
+  isPanningCanvas.value = false;
+  panPointerId = null;
+  if (capturedId !== null) {
+    try {
+      stageRef.value?.releasePointerCapture?.(capturedId);
+    } catch {
+      // ignore if capture was already released
+    }
+  }
+}
+
+function onStagePointerDown(e: PointerEvent) {
+  if (!imageLoaded.value || props.busy || isDrawingOp || isTransformingOp) return;
+  const isMiddleDrag = e.button === 1;
+  const isPanDrag = e.button === 0 && isPanActive.value;
+  if (!isMiddleDrag && !isPanDrag) return;
+  e.preventDefault();
+  startCanvasPan(e);
+}
+
+function onStagePointerMove(e: PointerEvent) {
+  if (!isPanningCanvas.value) return;
+  if (panPointerId !== null && e.pointerId !== panPointerId) return;
+  const nextPanX = panOriginX + (e.clientX - panStartClientX);
+  const nextPanY = panOriginY + (e.clientY - panStartClientY);
+  setZoomTransform({
+    zoomMode: 'custom',
+    zoomScale: localZoomScale.value,
+    panX: nextPanX,
+    panY: nextPanY,
+  });
+}
+
+function onStagePointerUp(e: PointerEvent) {
+  endCanvasPan(e.pointerId);
+}
+
+function onStagePointerCancel(e: PointerEvent) {
+  endCanvasPan(e.pointerId);
+}
+
 function onPointerDown(e: PointerEvent) {
   const canvas = canvasRef.value;
+  if (isPanActive.value || isPanningCanvas.value) return;
   if (e.button !== 0 || !canvas || !imageLoaded.value || props.busy) return;
   commitInlineText(true);
   const pt = clientToCanvasPoint(e.clientX, e.clientY);
@@ -576,7 +906,7 @@ function updateHoverCursor(pt: Point) {
 }
 
 function onPointerMove(e: PointerEvent) {
-  if (!imageLoaded.value) return;
+  if (!imageLoaded.value || isPanningCanvas.value) return;
   const pt = clientToCanvasPoint(e.clientX, e.clientY);
 
   if (isTransformingOp && transformOriginalOp && transformHandle && dragStart) {
@@ -624,7 +954,7 @@ function resetDragState() {
 }
 
 function onPointerUp(e: PointerEvent) {
-  if (e.button !== 0) return;
+  if (e.button !== 0 || isPanningCanvas.value) return;
 
   if (isTransformingOp && transformOriginalOp && transformHandle && dragStart) {
     const pt = clientToCanvasPoint(e.clientX, e.clientY);
@@ -675,7 +1005,7 @@ function onPointerUp(e: PointerEvent) {
 }
 
 function onCanvasDblClick(e: MouseEvent) {
-  if (!imageLoaded.value || props.busy) return;
+  if (!imageLoaded.value || props.busy || isPanActive.value || isPanningCanvas.value) return;
   const pt = clientToCanvasPoint(e.clientX, e.clientY);
   const ops = annotationState.getOps();
   for (let i = ops.length - 1; i >= 0; i--) {
@@ -752,7 +1082,31 @@ function onTextInputKeydown(e: KeyboardEvent) {
 }
 
 function onWindowKeydown(e: KeyboardEvent) {
+  if (e.code === 'Space' || e.key === ' ') {
+    if (
+      textInputVisible.value ||
+      isTextInputElement(typeof document !== 'undefined' ? document.activeElement : null) ||
+      isTextInputElement(e.target)
+    ) {
+      return;
+    }
+    e.preventDefault();
+    spacePressed.value = true;
+    return;
+  }
   if (textInputVisible.value) return;
+  if (
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.altKey &&
+    e.key.toLowerCase() === 'h' &&
+    !isTextInputElement(typeof document !== 'undefined' ? document.activeElement : null) &&
+    !isTextInputElement(e.target)
+  ) {
+    e.preventDefault();
+    onTogglePan();
+    return;
+  }
   if (e.key === 'Escape') {
     e.preventDefault();
     handleClose();
@@ -789,6 +1143,21 @@ function onWindowKeydown(e: KeyboardEvent) {
   }
 }
 
+function onWindowKeyup(e: KeyboardEvent) {
+  if (e.code === 'Space' || e.key === ' ') {
+    if (spacePressed.value) {
+      e.preventDefault();
+      spacePressed.value = false;
+    }
+  }
+}
+
+function onWindowBlur() {
+  spacePressed.value = false;
+  endCanvasPan();
+  resetDragState();
+}
+
 function loadImage(url: string) {
   const gen = ++loadGeneration;
   imageLoaded.value = false;
@@ -796,6 +1165,7 @@ function loadImage(url: string) {
   textInputVisible.value = false;
   editingTextOpIndex = -1;
   selectedOpIndex.value = -1;
+  panMode.value = false;
   activeTool.value = 'rect';
   subbarOpen.value = true;
   canvasCursor.value = 'crosshair';
@@ -845,12 +1215,69 @@ watch(
   },
 );
 
+watch(
+  () => props.zoomMode,
+  (v) => {
+    localZoomMode.value = v;
+    if (v === 'fit') {
+      localPanX.value = 0;
+      localPanY.value = 0;
+    }
+  },
+);
+
+watch(
+  () => props.zoomScale,
+  (v) => {
+    localZoomScale.value = clampCanvasZoom(v);
+  },
+);
+
+watch(
+  () => props.panX,
+  (v) => {
+    localPanX.value = Number.isFinite(v) ? v : 0;
+  },
+);
+
+watch(
+  () => props.panY,
+  (v) => {
+    localPanY.value = Number.isFinite(v) ? v : 0;
+  },
+);
+
+watch([localZoomMode, localZoomScale, localPanX, localPanY], () => {
+  nextTick(() => {
+    updateInlineTextPosition();
+    if (imageLoaded.value) {
+      scheduleRender();
+    }
+  });
+});
+
+defineExpose({
+  getEffectiveZoom,
+  getFitScale,
+  clientToCanvasPoint,
+  getOpsCount: () => annotationState.getOps().length,
+  isSpacePressed: () => spacePressed.value,
+  isPanMode: () => panMode.value,
+  setPanMode: (enabled: boolean) => {
+    panMode.value = enabled;
+    if (enabled) subbarOpen.value = false;
+  },
+  isPanning: () => isPanningCanvas.value,
+});
+
 onMounted(() => {
   window.addEventListener('keydown', onWindowKeydown);
-  window.addEventListener('blur', resetDragState);
+  window.addEventListener('keyup', onWindowKeyup);
+  window.addEventListener('blur', onWindowBlur);
   if (stageRef.value && typeof ResizeObserver !== 'undefined') {
     resizeObserver = new ResizeObserver(() => {
       updateCanvasFitSize();
+      updateInlineTextPosition();
       scheduleRender();
     });
     resizeObserver.observe(stageRef.value);
@@ -860,7 +1287,9 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onWindowKeydown);
-  window.removeEventListener('blur', resetDragState);
+  window.removeEventListener('keyup', onWindowKeyup);
+  window.removeEventListener('blur', onWindowBlur);
+  endCanvasPan();
   if (resizeObserver) {
     resizeObserver.disconnect();
     resizeObserver = null;
@@ -881,12 +1310,27 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="annot-canvas-shell">
-    <div ref="stageRef" class="annot-canvas-stage">
+    <div
+      ref="stageRef"
+      class="annot-canvas-stage"
+      :class="{
+        'is-custom-zoom': localZoomMode === 'custom',
+        'is-space-pan': isPanActive && !isPanningCanvas,
+        'is-panning': isPanningCanvas,
+      }"
+      @wheel="onStageWheel"
+      @mousedown="onStageMouseDown"
+      @pointerdown="onStagePointerDown"
+      @pointermove="onStagePointerMove"
+      @pointerup="onStagePointerUp"
+      @pointercancel="onStagePointerCancel"
+    >
       <div v-if="!imageLoaded" class="annot-canvas-loading">正在加载高清原图...</div>
       <canvas
         v-show="imageLoaded"
         ref="canvasRef"
         class="annot-canvas-el"
+        :class="{ 'is-custom-zoom': localZoomMode === 'custom' }"
         :style="canvasStyle"
         @pointerdown="onPointerDown"
         @pointermove="onPointerMove"
@@ -918,9 +1362,12 @@ onBeforeUnmount(() => {
         :has-selection="hasSelection"
         :busy="busy"
         :export-disabled="!imageLoaded"
+        :show-pan-tool="true"
+        :pan-mode="panMode"
         :close-label="closeLabel"
         :show-close-text="true"
         @tool-click="onToolClick"
+        @toggle-pan="onTogglePan"
         @update-rect="onUpdateRect"
         @update-arrow="onUpdateArrow"
         @update-brush="onUpdateBrush"
@@ -962,6 +1409,15 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
+.annot-canvas-stage.is-space-pan {
+  cursor: grab;
+}
+
+.annot-canvas-stage.is-panning {
+  cursor: grabbing;
+  user-select: none;
+}
+
 .annot-canvas-loading {
   color: var(--color-ink-secondary, #6e6e73);
   font-size: 13px;
@@ -975,6 +1431,13 @@ onBeforeUnmount(() => {
   border: 1px solid var(--color-border-strong, rgba(0, 0, 0, 0.14));
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
   touch-action: none;
+  will-change: transform;
+}
+
+.annot-canvas-el.is-custom-zoom {
+  max-width: none;
+  max-height: none;
+  flex-shrink: 0;
 }
 
 .annot-text-input {

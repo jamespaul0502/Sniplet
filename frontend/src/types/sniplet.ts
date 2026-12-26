@@ -166,6 +166,7 @@ export type ThemeMode = 'system' | 'light' | 'dark';
 
 export type IconName =
   | 'select'
+  | 'hand'
   | 'rect'
   | 'rect-filled'
   | 'circle'

@@ -1694,6 +1694,47 @@ pub async fn copy_history_item(
     .await?
 }
 
+fn dedup_non_empty_ids(ids: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if id.trim().is_empty() {
+            continue;
+        }
+        if seen.insert(id.clone()) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+#[tauri::command]
+pub async fn copy_history_items(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<usize, SnipletError> {
+    let unique_ids = dedup_non_empty_ids(ids);
+    if unique_ids.is_empty() {
+        return Err(SnipletError::InvalidArgument(
+            "no history items selected to copy".into(),
+        ));
+    }
+
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if unique_ids.len() == 1 {
+            let img = state.history.get_image(&unique_ids[0])?;
+            capture::copy_image_to_clipboard(&img)?;
+            Ok(1)
+        } else {
+            let paths = state.history.get_file_paths(&unique_ids)?;
+            capture::copy_file_paths_to_clipboard(&paths)?;
+            Ok(paths.len())
+        }
+    })
+    .await?
+}
+
 #[tauri::command]
 pub async fn save_history_item(
     app: AppHandle,
@@ -2060,6 +2101,23 @@ pub async fn delete_history_item(
         state.history.delete(&id)?;
         emit_history_updated(&app);
         Ok(())
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn delete_history_items(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<usize, SnipletError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let deleted = state.history.delete_many(&ids)?;
+        if deleted > 0 {
+            emit_history_updated(&app);
+        }
+        Ok(deleted)
     })
     .await?
 }
@@ -2554,5 +2612,20 @@ mod tests {
         let top_bounds = compute_tray_menu_bounds_for_monitor(3000, 20, mon);
         assert!(top_bounds.y > 20);
         assert!(top_bounds.y + top_bounds.height as i32 <= mon.rect.y + mon.rect.height as i32 - 12);
+    }
+
+    #[test]
+    fn dedup_non_empty_ids_preserves_order_and_skips_blank() {
+        let input = vec![
+            "".to_string(),
+            "   ".to_string(),
+            "b".to_string(),
+            "a".to_string(),
+            "b".to_string(),
+            "c".to_string(),
+            "a".to_string(),
+        ];
+        assert_eq!(dedup_non_empty_ids(input), vec!["b", "a", "c"]);
+        assert!(dedup_non_empty_ids(vec!["".to_string(), "  ".to_string()]).is_empty());
     }
 }
