@@ -39,7 +39,7 @@ if (-not (Test-Path $tauriConfPath)) {
 
 $tauriConf = Get-Content -Path $tauriConfPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $productName = if ($tauriConf.productName) { [string]$tauriConf.productName } else { 'Sniplet' }
-$version = if ($tauriConf.version) { [string]$tauriConf.version } else { '0.1.0' }
+$version = if ($tauriConf.version) { [string]$tauriConf.version } else { '1.0.0' }
 
 if (-not $OutDir) {
     $OutDir = Join-Path $repoRoot 'release'
@@ -170,6 +170,9 @@ Write-Step "Copying NSIS installer to $OutDir"
 if (-not (Test-Path $OutDir)) {
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 }
+
+Get-ChildItem -Path $OutDir -Filter "$productName*_x64-setup.exe" -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
 
 $outputInstallerPath = Join-Path $OutDir $installerFile.Name
 Copy-Item -LiteralPath $installerFile.FullName -Destination $outputInstallerPath -Force

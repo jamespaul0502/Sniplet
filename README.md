@@ -129,10 +129,10 @@ powershell -ExecutionPolicy Bypass -File scripts/cargo-env.ps1 build --release -
 
 ### 一键打包 Windows 安装包（NSIS `.exe`）
 
-使用根目录 [package.bat](package.bat) 或 [scripts/package.ps1](scripts/package.ps1) 自动完成前端构建、Tauri v2 NSIS 安装包构建与双项冒烟检查，并将标准 Windows `.exe` 安装包（`Sniplet_0.1.0_x64-setup.exe`，内置 `src-tauri/nsis/hooks.nsh` 安装/卸载前自动结束运行中旧进程钩子，支持直接覆盖安装）直接输出至 `D:\Project\Sniplet\release\` 目录：
+使用根目录 [package.bat](package.bat) 或 [scripts/package.ps1](scripts/package.ps1) 自动完成前端构建、Tauri v2 NSIS 安装包构建与双项冒烟检查，并将标准 Windows `.exe` 安装包（`Sniplet_1.0.0_x64-setup.exe`，内置 `src-tauri/nsis/hooks.nsh` 安装/卸载前自动结束运行中旧进程钩子，支持直接覆盖安装）直接输出至 `D:\Project\Sniplet\release\` 目录：
 
 ```powershell
-# 方式一：直接在项目根目录双击或运行 package.bat（输出 release\Sniplet_0.1.0_x64-setup.exe）
+# 方式一：直接在项目根目录双击或运行 package.bat（输出 release\Sniplet_1.0.0_x64-setup.exe）
 .\package.bat
 
 # 方式二：运行 PowerShell 打包脚本（-RunTests 会在打包前跑 typecheck + Vitest + cargo test）

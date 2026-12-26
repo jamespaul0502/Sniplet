@@ -3,7 +3,7 @@
 ; so tray-resident instances never block silent/1-click upgrades.
 
 !ifndef MUI_UNICON
-  !define MUI_UNICON "${INSTALLERICON}"
+  !define MUI_UNICON "${TAURIDIR}\icons\icon.ico"
 !endif
 
 !macro NSIS_HOOK_PREINSTALL
