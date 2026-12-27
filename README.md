@@ -1,98 +1,99 @@
-# Sniplet
+<div align="center">
+  <img src="src-tauri/icons/icon.png" alt="Sniplet Logo" width="88" height="88" />
+  <h1>Sniplet</h1>
+  <p>
+    <strong>轻量、高颜值、原生级体验的 Windows 桌面截图工具</strong><br />
+    基于 Tauri v2 · Rust · Vue 3 · TypeScript 构建，集区域截图、交互标注、滚动长截图、置顶贴图与历史管理于一体
+  </p>
 
-基于 **Tauri v2 + Rust + Vue 3 + TypeScript** 构建的 Windows 桌面截图工具（类似 Snipaste 与微信截图），支持常规截图与标注、无边框置顶贴图、滚动长截图自动拼接、可自定义偏好设置以及截图历史板。
+  <p>
+    <strong>简体中文</strong> · <a href="./README.en.md">English</a>
+  </p>
 
-## 功能特性
+  <p>
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64)-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11" />
+    <img src="https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2" />
+    <img src="https://img.shields.io/badge/Rust-2021-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust" />
+    <img src="https://img.shields.io/badge/Vue-3.5-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white" alt="Vue 3" />
+    <img src="https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License" /></a>
+  </p>
+</div>
 
-- **系统托盘与精简全局快捷键**：
-  - 单实例运行、系统托盘常驻；右键托盘弹出**自定义 Apple Liquid Glass 磨砂菜单窗口**（原生 Win11 圆角、跟随浅色/深色/系统主题、失焦或 `Esc` 自动收起），提供 **截图 (`F1`) / 打开截图历史板 (`F2`) / 设置 / 退出 Sniplet** 4 项操作；退出时自动停止采集线程并完整释放资源。
-  - 默认全局快捷键：
-    - `F1`：截图（支持区域自由框选、窗口智能吸附与整屏捕获，工具栏内一键发起滚动长截图）
-    - `F2`：打开截图历史板 / 主窗口
-- **常规截图与可交互标注**：
-  - 支持自由选区、窗口自动识别（基于 `EnumWindows` + `DWMWA_EXTENDED_FRAME_BOUNDS`，**唤起首帧即按光标位置自动高亮窗口，无需先移动鼠标**）与全屏截图，支持高 DPI（`PerMonitorV2`）。
-  - **零闪烁唤起与防误触**：覆盖层在画布绘制完成后再显式呈现，避免黑屏闪烁；禁用隐藏主窗口时的 DWM 淡出残影；覆盖层可见时自动忽略重复 `F1` 触发；取消顶部提示条保持纯净截图画面。
-  - **多显示器适配**：所有截图模式（区域 / 窗口 / 全屏 / 滚动）自动锁定当前光标所在显示器，跨不同 DPI 显示器切换采用两阶段 `SetWindowPos` 定位，并仅保留与目标显示器相交的窗口用于智能吸附；选区工具栏与信息条严格约束在目标显示器的可见工作区（`work_area`）内，避免落入异形副屏黑边死区。
-  - **选区二次微调**：框选完成后可通过 8 个控制点拖拽调整选区尺寸或拖动选区整体移动。
-  - **双层图标优先浮动工具栏与 6 种标注工具**（**矩形、箭头、画笔、文字、马赛克、模糊**）：
-    - 采用克制对称的 Apple Liquid Glass 图标优先主工具栏（6 个绘制工具 | 撤销/重做 | 长截图/贴图/保存/格式 | Action Blue「复制」主按钮与柔和取消按钮）；进入标注后**默认选中空心红色（`#ff3b30`）、最小线宽（`2px`）的「矩形」工具并展开其属性子栏**，点击当前工具可收起/展开子栏，靠近屏幕底部时自动向上翻转不裁切。
-    - 6 种工具各自独立记忆配置并本地持久化（8 色 Apple 调色板、3 档视觉圆点线宽/画笔大小、纯空心矩形、文字字号 14–64px、马赛克/模糊笔头形状与强度滑块）。
-    - **马赛克与模糊画笔笔头（3 种形状）**：**方形笔头 / 圆形笔头 / 椭圆笔头** 自由涂抹（3 档圆点笔头大小 16 / 28 / 46px + 颗粒/模糊度滑块），前端 Canvas 2D 与 Rust 后端光栅化完全一致；马赛克与模糊涂抹后不可拖动/缩放（支持 `Ctrl+Z` / `Ctrl+Y` 撤销与重做）。
-    - **可编辑图形二次调整**：任意绘制工具下直接点击已有**矩形、箭头、画笔、文字**即可选中并移动、8 方向缩放、角度旋转、拖拽箭头端点、实时调节颜色/线宽/字号或按 `Delete` 删除，双击文字支持原地修改，所有操作均支持**撤销 / 重做**（`Ctrl+Z` / `Ctrl+Y`）。
-    - **工具栏一键发起滚动长截图**：框选可滚动区域后直接点击主工具栏「长截图」按钮即可启动滚动捕获。
-  - 支持导出到系统剪贴板或保存为本地图片（PNG / JPEG / BMP）。
-- **贴图置顶**：将截图或选区作为独立无边框置顶（`WS_EX_TOPMOST`）悬浮窗口显示在屏幕最前端，支持拖拽移动、滚轮/角标缩放、透明度调节、复制/保存以及独立关闭（不影响托盘主进程）。
-- **滚动截图 / 长截图**：在截图选区工具栏点击「长截图」即可无弹窗直接启动后台连续滚动捕获（自动激活光标下目标窗口、依据选区高度自适应滚轮格数、平滑滚动等待与容错拼接），滚动到底部自动停止，或随时按 **`Esc`** 提前结束并保留已捕获片段，完成后自动写入历史并无缝弹出独立预览与标注窗口直接二次标注；拼接引擎自动过滤静态侧边栏与光标闪烁噪声帧。
-- **Apple Liquid Glass 设计语言与双主题切换**：
-  - 全应用五窗口（历史板、标注浮层、置顶贴图、独立预览与标注、托盘右键菜单）统一采用克制优雅的 Apple Liquid Glass 材质（`backdrop-filter: blur(20px) saturate(180%)` + 顶部高光细线、同心圆角、8pt 网格、SF Symbols 风格线性图标与按压微缩放反馈），并在 Windows 11 上为无边框窗口启用原生 DWM 圆角与窗口阴影。
-  - 完整支持 **跟随系统 / 浅色 / 深色**（`system` / `light` / `dark`）双主题模式，顶栏一键循环切换或在偏好设置中通过分段控件即时切换，设置持久化并在多窗口间实时同步；内置 `prefers-reduced-motion`、`prefers-reduced-transparency` 与 `prefers-contrast` 无障碍降级支持。
-- **无边框主窗口与截图历史板**：
-  - 采用无原生标题栏（`decorations: false`）的吸顶磨砂一体化顶栏（历史卡片滚动时在玻璃顶栏下方自然模糊），集成拖拽区域、分段筛选控件、Action Blue 主操作按钮、外观主题一键切换、双击最大化/还原、最小化与隐藏到托盘。
-  - 顶栏快捷开关 **「截图时隐藏本窗口」**，可即时切换截图时是否自动隐藏 Sniplet 主窗口（与偏好设置实时同步）。
-  - 自动保存最近截图记录，超限按 FIFO 自动淘汰旧记录与本地文件；支持按来源（区域/窗口/全屏/滚动）筛选，以及一键复制、保存、贴图与删除。
-  - **独立可缩放预览与标注一体化窗口（`preview.html`）**：左键点击历史卡片缩略图或点击「标注」均在同一个独立无边框可自由拉伸的原生窗口中打开（支持 Win11 圆角与按显示器工作区智能适配尺寸），顶部提供 **`预览` | `标注`** Apple 分段控件一键无缝切换：
-    - **预览模式**：支持按钮 / 滚轮缩放、`1:1` / 适应窗口、拖拽平移、`←` / `→` 切换上一张/下一张、一键复制/保存/贴图/删除，`Esc` 关闭窗口。
-    - **标注模式**：内嵌完整双层工具栏与标注画布（全部 6 种工具独立配置、3 种画笔笔头马赛克/模糊、文字字号调节与图形直接移动/缩放/旋转），支持一键复制、保存或贴图并自动写入历史与同步历史板，`Esc` 或点击「返回预览」即时切回预览模式。
-- **偏好设置中心**：
-  - **多动作全局快捷键自定义与即时重注册**：支持交互式快捷键录制、清除解绑、冲突检测与 OS 注册状态实时反馈，保存后无需重启即刻生效。
-  - **自定义路径与数据迁移**：支持自定义**默认图片保存目录**与**历史截图本地存储目录**（变更历史目录时自动完成已有截图与索引迁移）。
-  - **Windows 开机自启动**：写入当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`（无需管理员权限）。
-  - **外观主题与实用行为调节**：支持即时切换外观主题（跟随系统 / 浅色 / 深色），以及配置默认导出格式（PNG / JPEG / BMP）与 JPEG 质量（50–100）、免弹窗快速保存、截图时自动隐藏主窗口、历史记录保留上限（10–200 张）、贴图默认不透明度（30–100%）以及滚动截图帧间隔（100–1000 ms）与最大帧数（5–100 帧）。
-- **性能与稳定性加固**：
-  - 将剪贴板、历史读写、窗口控制等 Tauri 命令全面异步化并通过 `spawn_blocking` 卸载至后台线程池，避免阻塞 WebView2 UI 主线程。
-  - 历史记录写入在锁外完成 PNG 压缩，历史板缩略图采用并发度受限的队列与低分辨率降采样，消除大量记录加载卡顿。
-  - 前后端模糊（Blur）算法采用 `O(1)` 滑动窗口求和；选区遮罩支持 `requestAnimationFrame` 节流、`pointercancel`/`blur` 状态恢复与关闭后内存释放。
-  - 滚动长截图采用无干扰后台线程与 `Esc` 中断机制，应用退出与关闭时确保后台滚动线程可靠 Join 回收。
+---
 
-## 技术栈
+## 简介
 
-- **桌面框架与后端**：Tauri v2、Rust、Windows Win32 API（GDI / DWM / WIC / Clipboard / HotKey / Registry）
-- **前端界面**：Vue 3（`<script setup lang="ts">`）、TypeScript、Vite 6（五窗口多页打包：历史板 / 选区标注 / 贴图 / 独立预览与标注 / 托盘菜单）、Vitest
+**Sniplet** 是一款面向 Windows 10 / 11 的现代化桌面截图与标注工具（体验类似 Snipaste 与微信截图）。它采用 **Rust + Win32 原生能力** 保证低内存占用与毫秒级响应，并在前端以 **Apple Liquid Glass（液态玻璃）** 视觉语言打造全应用一致的深浅双主题交互体验。
 
-## 目录结构
+无论是日常快速框选标注、屏幕置顶贴图对照、长网页/文档自动滚动拼接，还是从历史板批量复制与二次编辑，Sniplet 都能以克制、顺手的方式一步到位。
 
-```text
-Sniplet/
-├── frontend/                  # Vue 3 + TypeScript 前端工程
-│   ├── index.html             # 主窗口：截图历史板与设置入口
-│   ├── overlay.html           # 截图选区与标注窗口
-│   ├── pin.html               # 无边框置顶贴图窗口
-│   ├── preview.html           # 独立可缩放历史预览与标注一体化窗口
-│   ├── tray-menu.html         # 自定义 Apple Liquid Glass 系统托盘右键菜单窗口
-│   ├── src/
-│   │   ├── components/        # Vue 组件（AppleIcon.vue、AnnotationToolbars.vue、AnnotationCanvas.vue、SettingsPanel.vue）
-│   │   ├── entries/           # 五窗口入口脚本（初始化双主题同步与样式令牌）
-│   │   ├── views/             # Vue 3 页面组件 (HistoryView / OverlayView / PinView / PreviewView / TrayMenuView)
-│   │   ├── lib/               # Tauri IPC 桥接、双主题同步、工具独立配置、标注状态机、历史板与设置模型
-│   │   └── types/             # TypeScript 共享类型定义
-│   ├── styles/                # Apple 双主题设计令牌 (apple-tokens.css) 与全局样式 (app.css)
-│   └── tests/                 # Vitest 前端单元测试
-├── src-tauri/                 # Tauri v2 + Rust 后端工程
-│   ├── src/
-│   │   ├── lifecycle.rs       # 单实例、系统托盘与多动作全局快捷键热更新生命周期
-│   │   ├── settings.rs        # SettingsStore 持久化、快捷键解析校验与开机自启动管理
-│   │   ├── capture.rs         # 全屏/窗口/区域捕获、WIC JPEG 质量编码、缩略图降采样与剪贴板
-│   │   ├── annotate.rs        # 标注光栅化引擎（O(1) 滑动窗口模糊）与撤销/重做栈
-│   │   ├── pin.rs             # 置顶贴图窗口管理（支持默认不透明度）
-│   │   ├── scroll.rs          # 滚动捕获与长图自动拼接
-│   │   ├── history.rs         # 历史板持久化存储（支持目录迁移与动态上限）
-│   │   ├── commands.rs        # 异步 Tauri IPC 命令层
-│   │   └── types.rs           # 共享数据结构与错误定义
-│   └── tests/                 # Rust 集成测试与回归测试
-└── scripts/
-    ├── cargo-env.ps1          # 自动加载 MSVC 环境并执行 Cargo 命令
-    └── package.ps1            # Windows 一键打包脚本（生成标准 NSIS 安装包并输出至 release/）
-```
+---
+
+## 核心特性
+
+### 1. 极速捕获与多屏高分适配
+- **全模式捕获**：支持自由选区、智能窗口吸附（基于 `EnumWindows` + `DWMWA_EXTENDED_FRAME_BOUNDS`，唤起首帧即按光标位置自动高亮窗口）以及整屏捕获。
+- **零闪烁唤起**：画布绘制完成后再显式呈现覆盖层，消除黑屏闪烁与隐藏主窗口时的 DWM 残影。
+- **多显示器与高 DPI 友好**：原生支持 `PerMonitorV2` 与混合 DPI 多屏环境；所有截图模式自动锁定当前光标所在显示器，工具栏与信息条严格约束在可见工作区（`work_area`）内，避免落入副屏死区。
+- **选区二次微调**：框选后支持 8 个控制点拖拽微调尺寸或拖动选区整体平移。
+
+### 2. 交互式标注工具栏
+- **6 种核心标注工具**：矩形、箭头、画笔、文字、马赛克、模糊，各工具配置独立记忆并本地持久化。
+- **双层图标优先工具栏**：默认选中 `2px` 红色空心矩形并展开属性子栏，贴近屏幕边缘时自动向上翻转防裁切；内置 8 色调色板与 3 档线宽/画笔尺寸。
+- **3 种笔头马赛克 / 模糊**：提供方形、圆形、椭圆笔头自由涂抹及强度滑块，前端 Canvas 2D 预览与 Rust 后端光栅化渲染效果完全一致。
+- **图形二次编辑**：任意工具状态下点击已有矩形、箭头、画笔或文字即可移动、8 向缩放、旋转或拖拽端点，双击文字原地修改，全程支持无限步撤销/重做（`Ctrl+Z` / `Ctrl+Y`）。
+- **多格式导出**：一键复制到系统剪贴板，或保存为 `PNG` / `JPEG`（可调质量）/ `BMP`。
+
+### 3. 自动滚动长截图
+- 在截图选区工具栏点击 **「长截图」** 即可无弹窗启动后台连续滚动捕获与自动拼接。
+- 自动激活光标下目标窗口、根据选区高度自适应滚轮步长，并过滤静态侧边栏与光标闪烁干扰帧。
+- 滚动到底部自动结束，也可随时按 `Esc` 提前停止并保留已拼接内容；完成后自动写入历史记录并弹出独立预览与标注窗口，方便直接二次编辑。
+
+### 4. 无边框置顶贴图
+- 将任意截图或历史记录生成独立无边框置顶（`WS_EX_TOPMOST`）悬浮窗口。
+- 支持自由拖拽移动、滚轮/边角缩放、不透明度调节、一键复制/保存以及独立关闭，不影响托盘主进程。
+
+### 5. 历史记录板与独立预览标注窗
+- **一体化无边框主窗口**：吸顶磨砂单行菜单栏，支持按来源（区域 / 窗口 / 全屏 / 滚动）筛选、窄窗渐进折叠以及「截图时自动隐藏本窗口」快捷开关。
+- **批量操作与自动淘汰**：支持历史记录原地进入批量选择模式，一键批量复制或删除；超限时按 FIFO 自动清理旧记录与本地文件。
+- **独立预览 & 标注一体窗**：点击历史缩略图即可在可自由拉伸的独立窗口中打开，顶部提供 `预览 | 标注` 分段控件无缝切换；支持画布缩放、抓手拖动平移、`1:1` / 适应窗口以及 `←` / `→` 切换上下张。
+
+### 6. 液态玻璃界面与偏好设置中心
+- **五窗口统一视觉**：历史板、截图遮罩、置顶贴图、独立预览标注窗与自定义系统托盘右键菜单均采用 Apple Liquid Glass 质感与 Windows 11 原生 DWM 圆角阴影。
+- **双主题实时同步**：支持 **跟随系统 / 浅色 / 深色** 模式，一键切换并跨窗口即时同步；内置减少动态效果、降低透明度与高对比度无障碍降级支持。
+- **灵活的偏好设置**：
+  - 全局快捷键录制、解绑、冲突检测与免重启热更新；
+  - 自定义默认保存目录与历史存储目录（切换历史目录自动迁移已有数据）；
+  - Windows 开机自启动（写入 `HKCU` 注册表，无需管理员权限）；
+  - 默认导出格式、JPEG 质量、免弹窗快速保存、历史保留上限、贴图默认不透明度、滚动帧间隔与最大帧数等可精细配置。
+
+---
+
+## 默认快捷键
+
+> 全局快捷键均可在 **设置 → 快捷键** 中自由录制和修改，保存后即时生效。
+
+| 快捷键 | 作用范围 | 说明 |
+| :--- | :--- | :--- |
+| `F1` | 全局 | 启动截图（区域框选 / 窗口吸附 / 整屏 / 滚动长截图） |
+| `F2` | 全局 | 打开或唤起截图历史板主窗口 |
+| `Ctrl + Z` / `Ctrl + Y` | 标注模式 | 撤销 / 重做标注操作 |
+| `Delete` | 标注模式 | 删除当前选中的标注图形 |
+| `←` / `→` | 历史预览窗 | 切换上一张 / 下一张历史截图 |
+| `Esc` | 截图 / 滚动 / 预览 | 取消选区、提前结束滚动长截图并保留结果，或关闭当前窗口 |
+
+---
 
 ## 开发与构建
 
 ### 环境要求
 
-- Windows 10 / 11 (x64)
-- Rust 工具链与 Visual Studio Build Tools（MSVC）
-- Node.js 20+ 与 pnpm
+- **操作系统**：Windows 10 / 11 (x64)
+- **Rust 工具链**：Rust (Edition 2021) + Visual Studio Build Tools (MSVC x64)
+- **Node.js 环境**：Node.js 20+ 与 `pnpm`
 
-### 前端开发、测试与构建
+### 1. 前端开发、检查与构建
 
 ```powershell
 # 安装前端依赖
@@ -104,46 +105,116 @@ pnpm --dir frontend typecheck
 # 运行前端单元测试（Vitest）
 pnpm --dir frontend test
 
-# 生产构建（输出至 frontend/dist）
+# 构建前端静态资源（输出至 frontend/dist）
 pnpm --dir frontend build
 ```
 
-### Rust 后端测试与 Release 构建
+### 2. Rust 后端测试与 Release 构建
 
-> 构建 Tauri 应用前请确保已执行 `pnpm --dir frontend build` 生成 `frontend/dist`。
+> 构建或运行 Rust 后端前，请先执行 `pnpm --dir frontend build` 生成 `frontend/dist`。
 
 ```powershell
 # 运行全部 Rust 单元测试与集成测试
-powershell -ExecutionPolicy Bypass -File scripts/cargo-env.ps1 test --offline
+powershell -ExecutionPolicy Bypass -File scripts/cargo-env.ps1 test
 
 # 构建 Windows Release 可执行文件
-powershell -ExecutionPolicy Bypass -File scripts/cargo-env.ps1 build --release --offline
+powershell -ExecutionPolicy Bypass -File scripts/cargo-env.ps1 build --release
 ```
 
-构建完成后，直接运行产物即可启动应用：
+> 若本地 Cargo 缓存已完整，可在上述命令后追加 `--offline` 离线执行。
+
+构建完成后可直接运行可执行文件：
 
 ```powershell
 .\src-tauri\target\release\sniplet.exe
 ```
 
-### 一键打包 Windows 安装包（NSIS `.exe`）
+### 3. 一键打包 Windows 安装包（NSIS `.exe`）
 
-使用根目录 [package.bat](package.bat) 或 [scripts/package.ps1](scripts/package.ps1) 自动完成前端构建、Tauri v2 NSIS 安装包构建与双项冒烟检查，并将标准 Windows `.exe` 安装包（`Sniplet_1.3.0_x64-setup.exe`，内置 `src-tauri/nsis/hooks.nsh` 安装/卸载前自动结束旧进程钩子与 `src-tauri/nsis/reinstall.nsh` 覆盖升级默认首选「请勿卸载」）直接输出至 `D:\Project\Sniplet\release\` 目录：
+项目内置 [package.bat](./package.bat) 与 [scripts/package.ps1](./scripts/package.ps1)，可自动完成前端构建、Tauri v2 NSIS 打包、图标校验与二进制冒烟测试，并将安装包输出至 `release/` 目录（默认命名为 `Sniplet_<version>_x64-setup.exe`）：
 
 ```powershell
-# 方式一：直接在项目根目录双击或运行 package.bat（输出 release\Sniplet_1.3.0_x64-setup.exe）
+# 方式一：直接运行根目录批处理脚本
 .\package.bat
 
-# 方式二：运行 PowerShell 打包脚本（-RunTests 会在打包前跑 typecheck + Vitest + cargo test）
-powershell -ExecutionPolicy Bypass -File scripts/package.ps1 -RunTests
+# 方式二：运行 PowerShell 打包脚本（-RunTests 会在打包前执行完整前后端测试，-Online 允许联网拉取依赖）
+powershell -ExecutionPolicy Bypass -File scripts/package.ps1 -RunTests -Online
 ```
 
-### 冒烟验证命令
+### 4. 二进制冒烟验证
 
 ```powershell
-# 验证托盘创建、全局快捷键初始化与退出清理
+# 验证托盘创建、全局快捷键初始化与退出资源清理
 .\src-tauri\target\release\sniplet.exe --smoke-test-exit --report-file smoke-exit.json
 
-# 验证无边框置顶贴图窗口（topmost、移动、缩放、独立关闭）
+# 验证无边框置顶贴图窗口（置顶、移动、缩放与独立关闭）
 .\src-tauri\target\release\sniplet.exe --smoke-pin-test --report-file smoke-pin.json
 ```
+
+---
+
+## 技术栈与项目结构
+
+- **后端与桌面外壳**：Tauri v2、Rust、Windows Win32 API（GDI / DWM / WIC / Clipboard / HotKey / Registry）
+- **前端与测试**：Vue 3 (`<script setup lang="ts">`)、TypeScript、Vite 6（五窗口多页构建）、Vitest
+
+<details>
+<summary>查看完整目录结构</summary>
+
+```text
+Sniplet/
+├── frontend/                  # Vue 3 + TypeScript 前端工程
+│   ├── index.html             # 主窗口：截图历史板与设置入口
+│   ├── overlay.html           # 截图选区与标注浮层窗口
+│   ├── pin.html               # 无边框置顶贴图窗口
+│   ├── preview.html           # 独立可缩放历史预览与标注一体窗
+│   ├── tray-menu.html         # 自定义 Apple Liquid Glass 托盘菜单窗口
+│   ├── src/
+│   │   ├── assets/            # 应用图标与静态资源
+│   │   ├── components/        # 核心组件（AnnotationCanvas / AnnotationToolbars / SettingsPanel / AppleIcon）
+│   │   ├── entries/           # 五窗口入口脚本（初始化主题同步与设计令牌）
+│   │   ├── views/             # 页面视图（HistoryView / OverlayView / PinView / PreviewView / TrayMenuView）
+│   │   ├── lib/               # Tauri IPC 桥接、主题同步、标注状态机、工具配置与数据模型
+│   │   └── types/             # 共享 TypeScript 类型定义
+│   ├── styles/                # 双主题设计令牌 (apple-tokens.css) 与全局样式 (app.css)
+│   └── tests/                 # Vitest 前端单元测试
+├── src-tauri/                 # Tauri v2 + Rust 后端工程
+│   ├── src/
+│   │   ├── lifecycle.rs       # 单实例、系统托盘与全局快捷键热更新
+│   │   ├── settings.rs        # 偏好设置持久化、快捷键校验与开机自启
+│   │   ├── capture.rs         # 全屏/窗口/区域捕获、WIC 编码、缩略图降采样与剪贴板
+│   │   ├── annotate.rs        # 标注光栅化引擎（O(1) 滑动窗口模糊）与撤销/重做栈
+│   │   ├── pin.rs             # 置顶贴图窗口生命周期与透明度管理
+│   │   ├── scroll.rs          # 后台滚动捕获与长图拼接引擎
+│   │   ├── history.rs         # 历史板存储、目录迁移、批量操作与 FIFO 淘汰
+│   │   ├── commands.rs        # 异步 Tauri IPC 命令层
+│   │   └── types.rs           # 共享数据结构与错误类型
+│   ├── nsis/                  # NSIS 安装/卸载钩子与覆盖升级配置
+│   ├── icons/                 # 应用图标资源
+│   └── tests/                 # Rust 集成与回归测试
+├── scripts/
+│   ├── cargo-env.ps1          # 自动加载 MSVC 环境并执行 Cargo 命令
+│   └── package.ps1            # Windows NSIS 一键打包与校验脚本
+├── package.bat                # 快捷打包入口
+├── LICENSE                    # MIT 开源协议
+├── README.md                  # 中文说明文档
+└── README.en.md               # 英文说明文档
+```
+
+</details>
+
+<details>
+<summary>性能与稳定性设计细节</summary>
+
+- **全链路异步化**：剪贴板写入、历史读写、图片编码与窗口控制等 IPC 命令均通过 `spawn_blocking` 卸载至后台线程池，不阻塞 WebView2 UI 主线程。
+- **低开销历史加载**：历史记录写入在锁外完成 PNG 压缩，历史板缩略图采用并发度受限队列与低分辨率降采样，大量历史记录仍保持流畅滚动。
+- **高效光栅化与内存回收**：前后端模糊算法采用 `O(1)` 滑动窗口求和；选区遮罩启用 `requestAnimationFrame` 节流、异常状态恢复与关闭后画布释放。
+- **可靠线程与安装升级体验**：滚动捕获线程支持 `Esc` 中断并在应用退出时可靠回收；NSIS 安装包内置升级前自动结束旧进程钩子、图标缓存刷新与默认保留覆盖安装选项。
+
+</details>
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源，你可以自由使用、修改与分发，只需保留原始版权与许可声明。
