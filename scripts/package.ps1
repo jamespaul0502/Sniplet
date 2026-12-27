@@ -179,6 +179,47 @@ if (-not (Test-Path $builtExe)) {
     throw "Release binary not found: $builtExe"
 }
 
+# 4c. Verify embedded PE icon in sniplet.exe matches src-tauri\icons\icon.ico
+$expectedIcoPath = Join-Path $srcTauriDir 'icons\icon.ico'
+if (-not (Test-Path $expectedIcoPath)) {
+    throw "Expected app icon not found: $expectedIcoPath"
+}
+Write-Step "Verifying embedded icon in sniplet.exe matches icons\icon.ico"
+Add-Type -AssemblyName System.Drawing
+$expectedIcon = New-Object System.Drawing.Icon($expectedIcoPath, 32, 32)
+$exeIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($builtExe)
+try {
+    $expectedBmp = $expectedIcon.ToBitmap()
+    $exeBmp = $exeIcon.ToBitmap()
+    try {
+        if ($expectedBmp.Width -ne $exeBmp.Width -or $expectedBmp.Height -ne $exeBmp.Height) {
+            throw "Embedded icon dimension mismatch: sniplet.exe=$($exeBmp.Width)x$($exeBmp.Height) vs icon.ico=$($expectedBmp.Width)x$($expectedBmp.Height)"
+        }
+        $diffPixels = 0
+        for ($y = 0; $y -lt $expectedBmp.Height; $y++) {
+            for ($x = 0; $x -lt $expectedBmp.Width; $x++) {
+                $p1 = $expectedBmp.GetPixel($x, $y)
+                $p2 = $exeBmp.GetPixel($x, $y)
+                if ($p1.A -ne $p2.A -or $p1.R -ne $p2.R -or $p1.G -ne $p2.G -or $p1.B -ne $p2.B) {
+                    $diffPixels++
+                }
+            }
+        }
+        if ($diffPixels -gt 0) {
+            throw "Embedded icon in sniplet.exe does not match $expectedIcoPath ($diffPixels differing pixels in 32x32 bitmap). Check Cargo build.rs rerun-if-changed cache."
+        }
+        Write-Host "  Verified: sniplet.exe embedded 32x32 icon matches icons\icon.ico (0 differing pixels)" -ForegroundColor Green
+    }
+    finally {
+        $expectedBmp.Dispose()
+        $exeBmp.Dispose()
+    }
+}
+finally {
+    $expectedIcon.Dispose()
+    $exeIcon.Dispose()
+}
+
 # 5. Binary smoke verification
 if (-not $SkipSmokeTest) {
     $tmpExitReport = Join-Path ([System.IO.Path]::GetTempPath()) ("sniplet-smoke-exit-$PID-" + [guid]::NewGuid().ToString('N') + '.json')

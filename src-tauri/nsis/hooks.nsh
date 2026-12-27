@@ -11,6 +11,11 @@
   Sleep 300
 !macroend
 
+!macro NSIS_HOOK_POSTINSTALL
+  ; Notify Windows Explorer to refresh file/shortcut icon caches after upgrade
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x0000, p 0, p 0)'
+!macroend
+
 !macro NSIS_HOOK_PREUNINSTALL
   nsExec::ExecToLog 'taskkill /F /T /IM "${MAINBINARYNAME}.exe"'
   Sleep 300
