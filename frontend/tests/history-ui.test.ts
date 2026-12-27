@@ -21,6 +21,7 @@ import { copyHistoryItems, deleteHistoryItems } from '../src/lib/tauri-bridge';
 import {
   formatHotkeyStatusSummary,
   formatThemeModeLabel,
+  formatUnifiedStatusPill,
   getThemeModeIcon,
   isInteractiveTitlebarTarget,
   useHistoryBatchSelection,
@@ -198,6 +199,27 @@ describe('HistoryView template cleanup & batch UI structure', () => {
     expect(historyViewTemplate).toContain('id="batch-delete-modal"');
     expect(historyViewTemplate).toContain('role="dialog"');
     expect(historyViewTemplate).toContain('aria-modal="true"');
+  });
+
+  it('merges hide-window toggle and compact status pills into the single primary topbar row with in-place batch switch', () => {
+    expect(historyViewTemplate).not.toContain('class="subbar');
+    expect(historyViewTemplate).not.toContain('id="tray-status-pill"');
+    expect(historyViewTemplate).not.toContain('id="hotkey-status-pill"');
+    expect(historyViewTemplate).toContain('id="topbar-status-strip"');
+    expect(historyViewTemplate).toContain('id="toggle-hide-main-label"');
+    expect(historyViewTemplate).toContain('id="history-count-pill"');
+    expect(historyViewTemplate).toContain('id="system-status-pill"');
+    expect(historyViewTemplate).toContain('class="topbar-drag-spacer"');
+
+    // Batch action bar and status strip live in the same contextual topbar slot via v-if / v-else
+    const contextSlot = historyViewTemplate.match(
+      /<div class="topbar-context-slot"[\s\S]*?<div class="topbar-drag-spacer"/,
+    )?.[0];
+    expect(contextSlot).toBeDefined();
+    expect(contextSlot).toContain('v-if="isMultiSelectMode"');
+    expect(contextSlot).toContain('id="batch-action-bar"');
+    expect(contextSlot).toContain('v-else');
+    expect(contextSlot).toContain('id="topbar-status-strip"');
   });
 });
 
@@ -498,5 +520,49 @@ describe('unified preview & annotate window, theme & titlebar helpers', () => {
     expect(formatHotkeyStatusSummary('', '', true, false)).toBe('快捷键未绑定');
     expect(formatHotkeyStatusSummary('F1', 'F2', false, false)).toBe('F1 截图 · F2 历史 未注册');
     expect(formatHotkeyStatusSummary('F1', 'F2', true, true)).toBe('F1 截图 · F2 历史 (备选)');
+  });
+
+  it('formatUnifiedStatusPill combines tray and hotkey status cleanly with full tooltip details', () => {
+    expect(formatUnifiedStatusPill(null, 'F1', 'F2')).toEqual({
+      text: '状态检测中',
+      title: '正在检测托盘与快捷键状态',
+      tone: 'neutral',
+    });
+
+    expect(
+      formatUnifiedStatusPill({ tray_created: true, hotkey_registered: true, hotkey_error: null }, 'F1', 'F2'),
+    ).toEqual({
+      text: 'F1 截图 · F2 历史',
+      title: '托盘已就绪 · F1 截图 · F2 历史',
+      tone: 'ok',
+    });
+
+    expect(
+      formatUnifiedStatusPill({ tray_created: true, hotkey_registered: false, hotkey_error: null }, '', ''),
+    ).toEqual({
+      text: '托盘已就绪',
+      title: '托盘已就绪 · 快捷键未绑定',
+      tone: 'ok',
+    });
+
+    expect(
+      formatUnifiedStatusPill(
+        { tray_created: true, hotkey_registered: false, hotkey_error: '热键被占用' },
+        'F1',
+        'F2',
+      ),
+    ).toEqual({
+      text: 'F1 截图 · F2 历史 未注册',
+      title: '托盘已就绪 · F1 截图 · F2 历史 未注册 · 详情：热键被占用',
+      tone: 'warn',
+    });
+
+    expect(
+      formatUnifiedStatusPill({ tray_created: false, hotkey_registered: true, hotkey_error: null }, 'F1', 'F2'),
+    ).toEqual({
+      text: '托盘未就绪 · F1 截图 · F2 历史',
+      title: '托盘未就绪 · F1 截图 · F2 历史',
+      tone: 'warn',
+    });
   });
 });

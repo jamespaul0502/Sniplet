@@ -67,6 +67,64 @@ export function formatHotkeyStatusSummary(
   return `${combined} 未注册`;
 }
 
+export interface UnifiedStatusPillModel {
+  text: string;
+  title: string;
+  tone: 'neutral' | 'ok' | 'warn';
+}
+
+export function formatUnifiedStatusPill(
+  lifecycle: { tray_created: boolean; hotkey_registered: boolean; hotkey_error?: string | null } | null,
+  regionShortcut: string,
+  historyShortcut: string,
+): UnifiedStatusPillModel {
+  if (!lifecycle) {
+    return {
+      text: '状态检测中',
+      title: '正在检测托盘与快捷键状态',
+      tone: 'neutral',
+    };
+  }
+
+  const trayOk = lifecycle.tray_created;
+  const trayLabel = trayOk ? '托盘已就绪' : '托盘未就绪';
+  const hasAnyShortcut = Boolean(regionShortcut.trim() || historyShortcut.trim());
+  const hotkeySummary = formatHotkeyStatusSummary(
+    regionShortcut,
+    historyShortcut,
+    lifecycle.hotkey_registered,
+    Boolean(lifecycle.hotkey_error),
+  );
+
+  const titleParts = [trayLabel, hotkeySummary];
+  if (lifecycle.hotkey_error) {
+    titleParts.push(`详情：${lifecycle.hotkey_error}`);
+  }
+  const title = titleParts.join(' · ');
+
+  if (!trayOk) {
+    return {
+      text: hasAnyShortcut ? `${trayLabel} · ${hotkeySummary}` : trayLabel,
+      title,
+      tone: 'warn',
+    };
+  }
+
+  if (!hasAnyShortcut) {
+    return {
+      text: trayLabel,
+      title,
+      tone: 'ok',
+    };
+  }
+
+  return {
+    text: hotkeySummary,
+    title,
+    tone: lifecycle.hotkey_registered ? 'ok' : 'warn',
+  };
+}
+
 export interface HistoryBatchControllerOptions {
   entries: Ref<HistoryEntry[]>;
   settingsOpen: Ref<boolean>;
@@ -338,30 +396,17 @@ const shortcutDisplayText = computed(() => activeRegionShortcut.value || '未绑
 const currentThemeIcon = computed(() => getThemeModeIcon(themeMode.value));
 const currentThemeLabel = computed(() => formatThemeModeLabel(themeMode.value));
 
-const trayStatusText = computed(() => {
-  if (!lifecycle.value) return '托盘检测中';
-  return lifecycle.value.tray_created ? '托盘已就绪' : '托盘未就绪';
-});
-
-const trayStatusClass = computed(() => {
-  if (!lifecycle.value) return 'pill';
-  return `pill ${lifecycle.value.tray_created ? 'ok' : 'warn'}`;
-});
-
-const hotkeyStatusText = computed(() => {
-  if (!lifecycle.value) return '快捷键检测中';
-  return formatHotkeyStatusSummary(
+const unifiedStatusPill = computed(() =>
+  formatUnifiedStatusPill(
+    lifecycle.value,
     activeRegionShortcut.value,
     activeHistoryShortcut.value,
-    lifecycle.value.hotkey_registered,
-    Boolean(lifecycle.value.hotkey_error),
-  );
-});
+  ),
+);
 
-const hotkeyStatusClass = computed(() => {
-  if (!lifecycle.value) return 'pill';
-  if (!activeRegionShortcut.value && !activeHistoryShortcut.value) return 'pill';
-  return `pill ${lifecycle.value.hotkey_registered ? 'ok' : 'warn'}`;
+const unifiedStatusClass = computed(() => {
+  const tone = unifiedStatusPill.value.tone;
+  return tone === 'neutral' ? 'pill status-pill-compact' : `pill status-pill-compact ${tone}`;
 });
 
 async function loadThumbnails(list: HistoryEntry[]) {
@@ -766,55 +811,111 @@ onBeforeUnmount(() => {
             <div class="brand-title" data-tauri-drag-region>Sniplet</div>
           </div>
 
-          <div
-            v-if="isMultiSelectMode"
-            id="batch-action-bar"
-            class="batch-action-bar no-drag"
-            role="toolbar"
-            aria-label="批量操作栏"
-          >
-            <button
-              id="btn-batch-select-all"
-              class="btn btn-sm btn-ghost batch-bar-btn"
-              type="button"
-              :disabled="batchBusy || entries.length === 0"
-              @click="toggleAllSelection"
+          <span class="topbar-divider topbar-brand-divider" aria-hidden="true" data-tauri-drag-region />
+
+          <div class="topbar-context-slot" data-tauri-drag-region>
+            <div
+              v-if="isMultiSelectMode"
+              id="batch-action-bar"
+              class="batch-action-bar no-drag"
+              role="toolbar"
+              aria-label="批量操作栏"
             >
-              {{ isAllSelected ? '取消全选' : '全选' }}
-            </button>
-            <span id="batch-selected-count" class="batch-count-label">
-              已选 {{ selectedCount }} 项
-            </span>
-            <button
-              id="btn-batch-copy"
-              class="btn btn-sm btn-primary btn-pill"
-              type="button"
-              :disabled="selectedCount === 0 || batchBusy"
-              @click="handleBatchCopy"
+              <button
+                id="btn-batch-select-all"
+                class="btn btn-sm btn-ghost batch-bar-btn"
+                type="button"
+                :disabled="batchBusy || entries.length === 0"
+                @click="toggleAllSelection"
+              >
+                {{ isAllSelected ? '取消全选' : '全选' }}
+              </button>
+              <span id="batch-selected-count" class="batch-count-label">
+                已选 {{ selectedCount }} 项
+              </span>
+              <button
+                id="btn-batch-copy"
+                class="btn btn-sm btn-primary btn-pill"
+                type="button"
+                title="批量复制选中截图"
+                :disabled="selectedCount === 0 || batchBusy"
+                @click="handleBatchCopy"
+              >
+                <AppleIcon name="copy" :size="13" />
+                <span class="batch-btn-label">批量复制</span>
+              </button>
+              <button
+                id="btn-batch-delete"
+                class="btn btn-sm btn-danger btn-pill"
+                type="button"
+                title="批量删除选中截图"
+                :disabled="selectedCount === 0 || batchBusy"
+                @click="openBatchDeleteModal"
+              >
+                <AppleIcon name="trash" :size="13" />
+                <span class="batch-btn-label">批量删除</span>
+              </button>
+              <button
+                id="btn-batch-cancel"
+                class="btn btn-sm btn-ghost batch-bar-btn"
+                type="button"
+                :disabled="batchBusy"
+                @click="exitSelectionMode"
+              >
+                完成
+              </button>
+            </div>
+
+            <div
+              v-else
+              id="topbar-status-strip"
+              class="topbar-status-strip no-drag"
+              aria-label="截图开关与状态"
             >
-              <AppleIcon name="copy" :size="13" />
-              <span>批量复制</span>
-            </button>
-            <button
-              id="btn-batch-delete"
-              class="btn btn-sm btn-danger btn-pill"
-              type="button"
-              :disabled="selectedCount === 0 || batchBusy"
-              @click="openBatchDeleteModal"
-            >
-              <AppleIcon name="trash" :size="13" />
-              <span>批量删除</span>
-            </button>
-            <button
-              id="btn-batch-cancel"
-              class="btn btn-sm btn-ghost batch-bar-btn"
-              type="button"
-              :disabled="batchBusy"
-              @click="exitSelectionMode"
-            >
-              完成
-            </button>
+              <label
+                id="toggle-hide-main-label"
+                class="quick-toggle-pill"
+                :class="{ active: hideMainOnCapture, busy: updatingHideMain }"
+                title="开启后，触发截图时自动隐藏主窗口；关闭则保留主窗口在画面中"
+              >
+                <input
+                  id="toggle-hide-main-on-capture"
+                  type="checkbox"
+                  class="quick-toggle-input"
+                  :checked="hideMainOnCapture"
+                  :disabled="updatingHideMain"
+                  @change="handleToggleHideMain"
+                />
+                <span class="quick-toggle-track" aria-hidden="true">
+                  <span class="quick-toggle-thumb" />
+                </span>
+                <AppleIcon class="quick-toggle-icon" :name="hideMainOnCapture ? 'eye-off' : 'eye'" :size="13" />
+                <span class="quick-toggle-text">截图时隐藏本窗口</span>
+              </label>
+
+              <div class="status-pills">
+                <span
+                  id="history-count-pill"
+                  class="pill history-count-pill"
+                  :title="`历史截图数量：${totalCount} / ${historyMaxItems}`"
+                >
+                  {{ totalCount }} / {{ historyMaxItems }}
+                </span>
+                <span
+                  id="system-status-pill"
+                  :class="unifiedStatusClass"
+                  role="status"
+                  :title="unifiedStatusPill.title"
+                  :aria-label="unifiedStatusPill.title"
+                >
+                  <span class="pill-dot" aria-hidden="true" />
+                  <span class="status-pill-text">{{ unifiedStatusPill.text }}</span>
+                </span>
+              </div>
+            </div>
           </div>
+
+          <div class="topbar-drag-spacer" data-tauri-drag-region aria-hidden="true" />
 
           <div class="action-bar no-drag">
             <button
@@ -828,7 +929,7 @@ onBeforeUnmount(() => {
               @click="toggleSelectionMode"
             >
               <AppleIcon name="check" :size="13" />
-              <span>批量选择</span>
+              <span class="batch-toggle-label">批量选择</span>
             </button>
 
             <span class="topbar-divider" aria-hidden="true" />
@@ -908,43 +1009,6 @@ onBeforeUnmount(() => {
           >
             <AppleIcon name="close" :size="13" />
           </button>
-        </div>
-      </div>
-
-      <div class="subbar no-drag">
-        <label
-          id="toggle-hide-main-label"
-          class="quick-toggle-pill"
-          :class="{ active: hideMainOnCapture, busy: updatingHideMain }"
-          title="开启后，触发截图时自动隐藏主窗口；关闭则保留主窗口在画面中"
-        >
-          <input
-            id="toggle-hide-main-on-capture"
-            type="checkbox"
-            class="quick-toggle-input"
-            :checked="hideMainOnCapture"
-            :disabled="updatingHideMain"
-            @change="handleToggleHideMain"
-          />
-          <span class="quick-toggle-track" aria-hidden="true">
-            <span class="quick-toggle-thumb" />
-          </span>
-          <AppleIcon :name="hideMainOnCapture ? 'eye-off' : 'eye'" :size="13" />
-          <span class="quick-toggle-text">截图时隐藏本窗口</span>
-        </label>
-
-        <div class="subbar-right">
-          <div class="status-pills">
-            <span id="history-count-pill" class="pill">{{ totalCount }} / {{ historyMaxItems }}</span>
-            <span id="tray-status-pill" :class="trayStatusClass">
-              <span class="pill-dot" aria-hidden="true" />
-              {{ trayStatusText }}
-            </span>
-            <span id="hotkey-status-pill" :class="hotkeyStatusClass">
-              <span class="pill-dot" aria-hidden="true" />
-              {{ hotkeyStatusText }}
-            </span>
-          </div>
         </div>
       </div>
     </header>
@@ -1144,24 +1208,31 @@ onBeforeUnmount(() => {
 .batch-action-bar {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px 6px;
+  gap: 5px;
+  padding: 2px 5px;
   border-radius: var(--radius-pill);
   background: var(--segment-bg);
   border: 1px solid var(--color-border);
   max-width: 100%;
-  flex-wrap: wrap;
-  animation: batch-bar-in 180ms var(--ease-apple);
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  animation: batch-bar-in 160ms var(--ease-apple);
 }
 
 @keyframes batch-bar-in {
   from {
     opacity: 0;
-    transform: translateY(-3px) scale(0.98);
+    transform: translateY(-2px) scale(0.985);
   }
   to {
     opacity: 1;
     transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .batch-action-bar {
+    animation: none;
   }
 }
 
