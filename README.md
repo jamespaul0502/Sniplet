@@ -30,6 +30,32 @@
 
 ---
 
+## 界面预览
+
+### 截图选区与双层标注工具栏
+
+支持自由选区、智能窗口吸附与 8 向控制点微调；集成矩形、箭头、画笔、文字、马赛克与模糊 6 种标注工具，搭配 Apple Liquid Glass 图标优先双层悬浮工具栏。
+
+<p align="center">
+  <img src="docs/screenshots/overlay-annotate.png" alt="截图选区与双层标注工具栏" width="100%" />
+</p>
+
+### 历史记录板（浅色 / 深色双主题）
+
+一体化吸顶磨砂单行顶栏，支持按截图来源筛选、原地批量复制/删除，以及跟随系统 / 浅色 / 深色主题跨窗口实时同步。
+
+| 浅色主题（Light Mode） | 深色主题（Dark Mode） |
+| :---: | :---: |
+| ![历史记录板浅色模式](docs/screenshots/history-light.png) | ![历史记录板深色模式](docs/screenshots/history-dark.png) |
+
+### 独立预览标注一体窗 & 偏好设置中心
+
+| 独立预览与标注窗口（支持画布缩放与抓手拖动） | 偏好设置中心（快捷键录制、目录迁移与主题切换） |
+| :---: | :---: |
+| ![独立预览与标注窗口](docs/screenshots/preview-annotate.png) | ![偏好设置中心](docs/screenshots/settings.png) |
+
+---
+
 ## 核心特性
 
 ### 1. 极速捕获与多屏高分适配
@@ -195,6 +221,8 @@ Sniplet/
 ├── scripts/
 │   ├── cargo-env.ps1          # 自动加载 MSVC 环境并执行 Cargo 命令
 │   └── package.ps1            # Windows NSIS 一键打包与校验脚本
+├── docs/
+│   └── screenshots/           # README 界面预览截图
 ├── package.bat                # 快捷打包入口
 ├── LICENSE                    # MIT 开源协议
 ├── README.md                  # 中文说明文档

@@ -30,6 +30,32 @@ Whether you need quick region captures and annotations, floating always-on-top p
 
 ---
 
+## UI Preview
+
+### Capture Overlay & Dual-Layer Annotation Toolbar
+
+Free-form region selection, instant window snapping, and 8-handle fine-tuning — paired with 6 interactive tools (Rectangle, Arrow, Brush, Text, Mosaic, Blur) inside an Apple Liquid Glass floating toolbar.
+
+<p align="center">
+  <img src="docs/screenshots/overlay-annotate.png" alt="Capture Overlay and Annotation Toolbar" width="100%" />
+</p>
+
+### History Board (Light & Dark Themes)
+
+Single-row frosted glass top bar with source filtering, in-place batch copy/delete, and real-time System / Light / Dark theme synchronization across all windows.
+
+| Light Mode | Dark Mode |
+| :---: | :---: |
+| ![History Board Light Mode](docs/screenshots/history-light.png) | ![History Board Dark Mode](docs/screenshots/history-dark.png) |
+
+### Standalone Preview/Editor & Preferences Center
+
+| Unified Preview & Annotate Window (Zoom & Hand-Pan) | Preferences Center (Hotkeys, Paths & Appearance) |
+| :---: | :---: |
+| ![Preview and Annotate Window](docs/screenshots/preview-annotate.png) | ![Preferences Center](docs/screenshots/settings.png) |
+
+---
+
 ## Key Features
 
 ### 1. Fast Capture & Multi-Monitor High-DPI Support
@@ -195,6 +221,8 @@ Sniplet/
 ├── scripts/
 │   ├── cargo-env.ps1          # Auto-loads MSVC toolchain env and runs Cargo
 │   └── package.ps1            # One-click Windows NSIS packaging & verification script
+├── docs/
+│   └── screenshots/           # README UI preview screenshots
 ├── package.bat                # Quick packaging wrapper
 ├── LICENSE                    # MIT License
 ├── README.md                  # Chinese documentation (default)
